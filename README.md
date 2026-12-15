@@ -1,11 +1,62 @@
-# PENS DriveLab
+# PENS DriveLab D2
 
-Firmware D2.0 untuk Arduino Due Programming Port dan aplikasi Windows Python 3.12. D2 dikembangkan dari D1 dan mempertahankan protokol serial v1 pada 115200 baud. Sketsa aktif berada di `firmware/DriveLab/DriveLab.ino`. D1 asli disertakan di folder firmware sebagai pembanding. Binary hasil kompilasi D2 ada di `build/DriveLab.ino.bin`.
+Aplikasi Windows untuk mengendalikan motor DC dengan Arduino Due, memantau kecepatan dan membandingkan respons kontroler. Gunakan firmware D2.0, protokol v1 pada 115200 baud dan **batas duty 15%** untuk semua mode. Arus nominal motor belum diketahui.
 
-## Upload dan jalankan
+## Membuka aplikasi
 
-1. Ekstrak ZIP, buka PowerShell **di dalam folder pens_drivelab**. Tutup aplikasi atau Serial Monitor yang memakai COM10. Matikan catu motor selama upload.
-2. Dengan Arduino IDE, pasang board **Arduino SAM Boards (32-bits ARM Cortex-M3)**, library **Encoder** dan **LiquidCrystal**. Buka sketsa aktif, pilih **Arduino Due (Programming Port)** serta port yang sesuai, lalu Upload. Dengan Arduino CLI, perintah ekuivalennya:
+1. Siapkan Python 3.12 di PATH. Klik dua kali **Mulai.cmd** di folder proyek. Peluncur membuat `.venv` dan memasang dependensi saat pertama dijalankan. Siapkan sebelum ke lab bila internet terbatas.
+2. Hanya satu jendela dashboard yang bisa berjalan. Untuk memakai kode baru, hentikan motor, selesaikan rekaman, putuskan koneksi, tutup jendela lama, lalu buka **Mulai.cmd** lagi.
+3. Bila D2.0 sudah terpasang, lanjutkan ke kontrol manual. Untuk pemasangan pertama, ikuti bagian firmware di bawah.
+
+Dari PowerShell di folder proyek, jalankan `.\Mulai.cmd`. Setelah instalasi, perintah langsungnya `.\.venv\Scripts\python.exe app\dashboard.py`.
+
+## Kontrol manual dan rekam CSV
+
+1. Periksa rangkaian dan batas catu bersama pendamping lab. Tutup Serial Monitor atau probe yang memakai port yang sama. Di blok kiri pilih Programming Port (contoh COM10), klik **Hubungkan**. Tunggu status IDLE, telemetri bergerak dan poros berhenti. Tombol kini bertuliskan **Putuskan**.
+2. Pilih OL, arah yang sesuai, PWM manual 10% dan batas 15%. **START** mengirim pengaturan lalu menjalankan motor. Tombol berubah menjadi **STOP** dan tetap terlihat saat isian digulir. **Terapkan kontrol** mengirim perubahan parameter. Untuk mengubah batas, lakukan saat IDLE.
+3. Di **Live**, bandingkan kecepatan terukur (PV) dengan target (SP). Grafik Duty menunjukkan perintah efektif motor. Saat CW dan duty nonnol, level pin D3 terbalik terhadap duty efektif. Arahkan kursor ke grafik untuk melihat ikon hapus di kiri bawah di samping tombol **A**. Ikon ini mengosongkan kedua grafik Live. Di **Eksperimen**, ikon menghapus kurva dan legenda saja. Tabel, berkas dan rekaman tetap ada.
+4. Klik **Rekam CSV** untuk merekam manual. Tekan **STOP**, pastikan IDLE, duty 0% dan tunggu poros benar-benar berhenti. STOP tidak mengakhiri rekaman manual. Klik **Selesai merekam** agar bagian saat motor berhenti ikut tersimpan.
+5. Untuk uji PI pada rig ini, contoh yang sudah diuji adalah 450 RPM, Kp 0,5 dan Ki 1. Ulangi START dan STOP. Saat selesai klik **Putuskan**. Jika muncul “MCU memulai sesi baru (reset)”, periksa kondisi motor dan kabel, hubungkan lagi dan tunggu telemetri baru. Eksperimen lama tidak dilanjutkan otomatis. Jika ada fault, selesaikan penyebabnya sebelum **Clear fault**.
+
+## Memilih eksperimen
+
+Mulai dari IDLE setelah poros berhenti dan rekaman manual selesai. Aplikasi merekam setiap ulangan otomatis.
+
+| Tombol | Kapan dipakai |
+|---|---|
+| **Benchmark 3×** | Uji satu mode tiga kali untuk melihat konsistensi respons. Arah selalu CW. Baseline 6 detik, lalu step 12 detik. |
+| **5 mode × 3** | Jalankan 15 ulangan dalam blok mode yang diacak. Semua memakai satu set gain dari panel. Untuk gain berbeda, jalankan Benchmark tiap mode secara terpisah. |
+| **Step ID + SIMC 3×** | Ukur respons naik dan turun dalam OL untuk mencari model motor. Arah mengikuti pilihan. Bawaan 5 → 15 → 5%, tiap fase 6 detik. |
+| **Terapkan usulan** | Hanya jika ada hasil SIMC yang valid. Periksa prediksi, tunggu IDLE dan konfirmasi untuk mengirim gain serta mode PI/PID. START tetap terpisah. |
+
+**Batas Benchmark (3A).** Target bawaan **200 → 450 RPM**. Untuk P, PI, PD, PID dan paket lima mode, perkiraan maksimum = batas duty (%) × 40 RPM/%. Pada 15%, step 541–600 RPM memunculkan peringatan, di atas 600 RPM ditolak. Nilai 540 RPM tepat belum memicu peringatan batas. Perkiraan ini berasal dari rig lab. Beban dapat memengaruhi kecepatan yang tercapai. Step RPM harus lebih tinggi dari baseline. OL tunggal dan Step ID memakai step duty sesuai batas.
+
+**Membaca tabel (4A).** Tiap ulangan yang berhasil dianalisis menambah satu baris. Setelah tiga ulangan muncul rerata ± simpangan baku. Rise menunjukkan waktu naik, OS menunjukkan seberapa jauh respons melampaui nilai akhir dan Settling menunjukkan waktu hingga respons stabil. RPM akhir adalah rerata dua detik terakhir. Untuk OL, tanda **—** pada Error (RPM), IAE dan TV duty memang disengaja karena masukan OL berupa duty. Mode tertutup juga menampilkan selisih target, akumulasi besar error dan total perubahan duty. Jika Ki = 0 pada PI/PID atau Kd = 0 pada PD/PID, aplikasi memperingatkan bahwa aksi terkait tidak aktif. Eksperimen tetap bisa berjalan.
+
+**Tuning rig ini dilakukan manual.** Bandingkan hasil Benchmark PI sebelum dan sesudah mengubah satu gain. Pada uji 15 Desember, tiga Step ID selesai tetapi keenam fit ditolak. Perkiraan konstanta waktu motor sekitar 17 ms, lebih pendek dari interval sampel 20 ms. Tidak ada usulan untuk diterapkan. Ambang analisis tetap berlaku. Rincian preset dan baseline tambahan ada di [ringkasan proyek](RINGKASAN_PROYEK.md).
+
+## Hasil di `runs/`
+
+Setiap rekaman dashboard menghasilkan CSV berisi 13 kolom F dan `session` serta metadata `.json` dengan nama dasar sama. Benchmark yang berhasil dianalisis juga menghasilkan `.metrics.json`. Kunci metrik lama dipertahankan termasuk untuk OL.
+
+Di rekaman baru, dashboard menambahkan objek `"end"` ke `.json` setelah CSV ditutup. Isinya `reason`, `message` (bisa kosong), dan `ended_at` (waktu lokal PC, `YYYYmmdd-HHMMSS-ffffff`).
+
+| `reason` | Artinya |
+|---|---|
+| `completed` | Firmware mengonfirmasi `TEST END` untuk satu ulangan. Analisis masih bisa menolak datanya. |
+| `user_stop` | Operator menekan STOP saat eksperimen. Aplikasi menunggu konfirmasi STOP dan telemetri baru IDLE dengan duty nol. |
+| `abort` | Aplikasi membatalkan rekaman, misalnya karena fase hilang, fault atau gagal menulis CSV. Lihat `message`. |
+| `disconnected` | Koneksi diputus, telemetri terputus atau MCU memulai sesi baru. |
+| `manual_stop` | Operator memilih **Selesai merekam** pada rekaman manual. |
+| `app_closed` | Jendela ditutup ketika rekaman masih aktif. |
+
+`"end"` bisa tidak ada pada data lama, rekaman aktif, aplikasi yang berhenti mendadak atau kegagalan penyimpanan. Jangan menyimpulkan penyebabnya dari ketiadaan kunci ini.
+
+## Pemasangan firmware dan pemeriksaan rig
+
+- Cocokkan D2/D3 driver IBT-2, encoder D50/D52, rotary D24/D25 dan tombol D26. Verifikasi tegangan sinyal terhadap batas I/O Due 3,3 V sebelum memasang shield. Isolasi fisik A0 keypad. Matikan catu motor saat merangkai dan upload.
+- Periksa arah dari sisi poros yang sama, tanda RPM, CPR 800 dan ESIGN −1. Verifikasi rating motor dan batas arus catu. V/I dan energi masih indikatif. Gunakan proteksi arus perangkat lunak hanya setelah kalibrasi.
+- D1 tersedia sebagai pembanding. Kompilasi sendiri `firmware/DriveLab/DriveLab.ino`. Tutup aplikasi yang memakai port. Di Arduino IDE pasang **Arduino SAM Boards (32-bits ARM Cortex-M3)**, **Encoder** dan **LiquidCrystal**, pilih **Arduino Due (Programming Port)** dan port yang sesuai, lalu Upload. Alternatif Arduino CLI berikut memakai contoh COM10.
 
 ~~~powershell
 arduino-cli core update-index
@@ -15,37 +66,13 @@ arduino-cli compile --fqbn arduino:sam:arduino_due_x_dbg --output-dir build firm
 arduino-cli upload -p COM10 --fqbn arduino:sam:arduino_due_x_dbg --input-dir build firmware\DriveLab
 ~~~
 
-3. Dengan Python 3.12 di PATH, jalankan:
-
-~~~powershell
-.\Mulai.cmd
-~~~
-
-Peluncur membuat .venv dan memasang dependensi. Lakukan instalasi pertama sebelum ke lab bila koneksi internet di sana terbatas. Untuk menjalankan lagi secara langsung:
-
-~~~powershell
-.\.venv\Scripts\python.exe app\dashboard.py
-~~~
-
-4. Pilih COM10 dan klik **Hubungkan / putus**. Tunggu IDLE. Pilih OL, arah, dan duty. **START** mengirim parameter lalu meminta firmware memulai motor. STOP dapat ditekan kapan saja. Indikator menampilkan state aktual, arah, mode, RPM bertanda, dan duty aktual. Plot PV menunjukkan kecepatan menurut arah terpilih. **Terapkan kontrol** memperbarui parameter. Saat running, perubahan batas duty memerlukan STOP dan apply di IDLE.
-
-## Checklist satu sesi lab
-
-- [ ] Cocokkan pin D2/D3 driver IBT-2 dengan rig D1, encoder D50/D52, rotary D24/25 dan tombol D26. Verifikasi tegangan sinyal terhadap batas I/O Due 3,3 V sebelum menyambungkan shield. Isolasi fisik A0 keypad sesuai G1. Pertahankan catu motor mati saat memasang rangkaian.
-- [ ] Default 800 CPR, ESIGN −1. Verifikasi RPM bertanda dan arah fisik dari sisi poros yang sama. Uji OL 15% kedua arah, STOP sampai IDLE, duty nol, dan poros berhenti. Uji reversing bertahap sesuai kondisi mekanis rig. Uji putus komunikasi dengan daya dan supervisor lab terkendali. Setelah COMM, hubungkan ulang dan Clear fault saat poros berhenti. Aplikasi tidak melanjutkan eksperimen setelah reset.
-- [ ] Konfirmasi rating motor, batas arus catu dan pembacaan V/I. Hanya titik 15% dir 0 yang terverifikasi dari sesi D1. Batas awal D2 15% berlaku pada OL dan semua kontrol tertutup. Tetapkan limit baru dari hasil uji bertahap. Angka V/I dan energi bersifat indikatif. Proteksi arus perangkat lunak diaktifkan hanya lewat CAL ILIM dalam mA setelah kalibrasi G3/G4.
-- [ ] Uji P kecil, lalu PI pada setpoint yang dapat dicapai di bawah batas duty. STOP/FAULT dan perubahan mode harus terlihat di telemetri. Pastikan tersimpan CSV dan JSON di folder runs. Bila dashboard dan probe bergantian, tutup koneksi serial sebelumnya.
-- [ ] Gunakan kurva statis untuk menentukan duty baseline/step mode OL dan RPM benchmark yang dapat dicapai. Ulang untuk CW/CCW. Sebelum benchmark standar lakukan warm-up 90 s di 1500 RPM jika sudah tervalidasi, kemudian STOP. Protokol default 1000 → 2500 RPM memerlukan headroom. Jika hanya 15% yang tervalidasi, sesuaikan target, atau tunda benchmark penuh.
-- [ ] Benchmark 3× menjalankan mode terpilih. Tombol **5 mode × 3** mengacak blok mode dan menjalankan tiga ulangan per mode memakai nilai Kp/Ki/Kd dari panel. Untuk gain khusus tiap mode jalankan terpisah. Baseline 6 s dan step 12 s. Hasil ulangan ditumpuk pada grafik dan metrik disimpan per run. Untuk OL, masukkan duty hasil invers kurva statis untuk kedua target RPM.
-- [ ] Step ID hanya dari IDLE. Isi duty dasar dan step di atas deadband, durasi ≥ max(3 s, 5τ), lalu pilih PI/PID serta preset. Untuk tiga titik operasi, isi dua baseline tambahan dipisahkan koma (satuan %). Besar step tetap sama untuk semua titik. Setiap titik diuji naik dan turun tiga kali. Aplikasi memilih titik terdekat 2000 RPM di antara titik yang diuji. Fit ditolak bila R² < 0,95, CV τ ≥ 15%, data terputus atau perubahan terlalu kecil. Periksa usulan dan kurva prediksi sebelum klik **Terapkan usulan**. START terpisah. Benchmark berikutnya dapat dibandingkan dengan prediksi di grafik yang sama.
-
 ## Operasi firmware dan telemetri
 
 Ticks 20 ms, RPM berbasis Δt sebenarnya. PID paralel ternormalisasi memakai error RPM/40, derivatif PV terfilter, conditional integration, dan keluaran satu arah terbatas. Filter default 60 ms. Tombol rotary lokal menghentikan motor, tahan ≥800 ms saat IDLE/LOCAL untuk START. Putaran rotary mengubah setpoint (50 RPM/detent) atau duty OL (1%/detent). LCD berganti tampilan secara otomatis, keypad A0 dinonaktifkan. Mode awal lokal OL dan PWM nol. Selama remote, hanya STOP lokal diterima.
 
-Konfigurasi kalibrasi volatil. Untuk proteksi arus, kirim `cal IOFF <mV>`, `cal ISENS <mV/A>`, lalu `cal ILIM <mA>` di shell saat IDLE. Membuka kembali Programming Port dapat mereset nilai ke bawaan. Untuk pengujian dengan kalibrasi melalui GUI, letakkan `calibration.json` di samping README sebelum menghubungkan. Contoh minimal `{"CPR":800,"ESIGN":-1}`. Gunakan angka hasil pengukuran untuk VK, IOFF, ISENS, OVS, dan ILIM. UMAX di GUI menggunakan batas duty yang diatur operator. Perubahan arah di RUNNING menurunkan duty, menunggu 5 tick pelan dan dwell 200 ms. Timeout 5 s dan fault lain terkunci. Perintah STOP menghentikan tes dan memulai ramp ke nol.
+Konfigurasi kalibrasi volatil. Untuk proteksi arus, kirim `cal IOFF <mV>`, `cal ISENS <mV/A>`, lalu `cal ILIM <mA>` di shell saat IDLE. Membuka kembali Programming Port dapat mereset nilai ke bawaan. Untuk pengujian dengan kalibrasi melalui GUI, letakkan `calibration.json` di samping README sebelum menghubungkan. Contoh minimal `{"CPR":800,"ESIGN":-1}`. Gunakan angka hasil pengukuran untuk VK, IOFF, ISENS, OVS, dan ILIM. UMAX di GUI menggunakan batas duty yang diatur operator. Saat membalik arah di RUNNING, firmware menurunkan duty ke nol. Duty harus nol dan kecepatan absolut di bawah 30 RPM selama 15 tick berturut-turut (300 ms) sebelum arah berganti (`firmware/DriveLab/drivelab_core.h:128–134`). Timeout 5 s dan fault lain terkunci. Perintah STOP menghentikan tes dan memulai ramp ke nol.
 
-Alat probe kompatibel dengan D1/D2 (shell dan logger). Contoh:
+Alat probe mendukung D1/D2. Lepaskan koneksi dashboard sebelum menjalankan shell atau logger berikut.
 
 ~~~powershell
 .\.venv\Scripts\python.exe tools\drivelab_probe.py shell --port COM10
@@ -55,27 +82,56 @@ Alat probe kompatibel dengan D1/D2 (shell dan logger). Contoh:
 
 CSV mempertahankan 13 kolom F, ditambah session. Logger membagi sesi saat BOOT atau diskontinuitas. seq 16-bit dan t_us 32-bit boleh rollover. log_stats menghitung sesi terakhir bila ada reset dan menangguhkan hitungan CPR lintas sesi. GUI menutup run aktif saat reset/putus. Hubungkan kembali untuk memulai rekaman baru.
 
-## Model dan uji software
+## Model SIMC
 
 SIMC PI memakai Kc=τ/[K(τc+θe)], Ti=min(τ,4(τc+θe)), θe=θ+Ts/2. Untuk PID digunakan improved SIMC bentuk seri Td=θe/3, lalu dikonversi ke paralel: Kp=Kc(1+Td/Ti), Ki=Kc/Ti, Kd=Kc·Td. Preset memakai τc/θe=1,2,4. Prediksi memakai plant linier lokal pada langkah 1 ms, kontrol diskret 20 ms dengan Tf, saturasi dan AW. Respons fisik dekat deadband atau saturasi perlu dibandingkan terhadap log. Referensi metode: Skogestad (2003), *Simple analytic rules for model reduction and PID controller tuning*, dan Grimholt & Skogestad, *Optimal PID-Control for First Order Plus Time Delay Systems & Verification of the SIMC Rules* (2013), https://skoge.folk.ntnu.no/publications/2013/grimholt-pid-npc/ .
 
-Source fixture dipakai oleh test harness. GUI pengguna hanya membuka port serial fisik. Perintah uji di Linux dari folder proyek:
+## Uji PC di Windows
+
+Jalankan dari folder proyek setelah instalasi dengan `Mulai.cmd`. Gunakan PowerShell, Python dari `.venv` dan `g++` di PATH. Tidak perlu membuka COM10. Uji GUI memakai port palsu dan mengisolasi lokasi kunci aplikasi (`tests/test_gui.py:622`). Jika dashboard sedang terbuka, gunakan juga TEMP/TMP terpisah untuk proses uji seperti di bawah. Perintah ini memulihkan pengaturan terminal saat selesai.
+
+~~~powershell
+$py = '.\.venv\Scripts\python.exe'
+$oldTemp, $oldTmp = $env:TEMP, $env:TMP
+$dir = New-Item -ItemType Directory -Path (Join-Path $oldTemp ([guid]::NewGuid().ToString()))
+try {
+    $env:TEMP = $env:TMP = $dir.FullName
+    & $py -m unittest discover -s app -p "test_*.py"
+    & $py tests\test_worker.py
+    & $py tests\test_gui.py
+    & $py tests\test_analysis.py
+    & $py tests\bench_table.py
+    & $py tests\id_sequence.py
+    g++ -std=c++11 tests\core.cpp -o "$($dir.FullName)\core.exe"
+    if ($LASTEXITCODE -eq 0) { & "$($dir.FullName)\core.exe" }
+    g++ -std=c++11 tests\fixes.cpp -o "$($dir.FullName)\fixes.exe"
+    if ($LASTEXITCODE -eq 0) { & "$($dir.FullName)\fixes.exe" }
+} finally {
+    $env:TEMP, $env:TMP = $oldTemp, $oldTmp
+}
+~~~
+
+Periksa hasil setiap perintah. Pesan `Gagal menutup CSV: flush gagal` berasal dari simulasi kegagalan tulis di uji GUI. Pastikan hasil akhirnya `OK`. `id_sequence.py` membaca dua CSV ID tanggal 11 Desember dari `runs/`.
+
+## Uji tambahan di Linux atau WSL
+
+Gunakan lingkungan Python dengan dependensi proyek dan `g++`. Fixture hanya untuk pengujian. Skrip sanitizer memeriksa D1, sedangkan `core.cpp` dan `fixes.cpp` memeriksa D2. Regresi D2 mencakup STALL pada batas 15%, perpindahan ke OL tanpa lonjakan ke PWM lama dan penolakan PWM di atas batas.
 
 ~~~sh
-(cd app && python -m unittest test_protocol)
+export QT_QPA_PLATFORM=offscreen
+python -m unittest discover -s app -p 'test_*.py'
+python tests/test_worker.py
+python tests/test_gui.py
 python tests/test_analysis.py
+python tests/bench_table.py
+python tests/id_sequence.py
 g++ -std=c++11 tests/core.cpp -o /tmp/dlcore && /tmp/dlcore
+g++ -std=c++11 tests/fixes.cpp -o /tmp/dlfix && /tmp/dlfix
 ASAN_OPTIONS=detect_leaks=0 sh firmware/tests/run_tests.sh
 g++ -std=c++11 -Ifirmware/tests/sim firmware/tests/sim/drive_main.cpp -o /tmp/dl_sim
 python tests/end_to_end.py /tmp/dl_sim ID
 python tests/end_to_end.py /tmp/dl_sim BENCH
+python tests/serial_gui.py /tmp/dl_sim
 ~~~
 
-Build target dan uji PC menggunakan Linux. Upload fisik, perilaku Windows/COM10, RPM, batas arus, pembalikan arah, STOP akhir, serta gain hasil tuning nyata memerlukan sesi lab.
-
-Untuk memeriksa jalur pyserial ke GUI pada pseudo-terminal Linux, jalankan `python tests/serial_gui.py /tmp/dl_sim` setelah membangun fixture. Uji ini mencakup putaran dua arah, STOP akhir ke IDLE, dan CSV. Jika pengujian identifikasi atau benchmark ditolak saat terjadi jitter besar atau kehilangan frame, file mentah tetap tersimpan untuk diperiksa.
-
-## Catatan review (Claude)
-- `build/DriveLab.ino.bin` bawaan paket asli dihapus: tidak bisa diverifikasi. Kompilasi sendiri dari `firmware/DriveLab/DriveLab.ino`.
-- Perbaikan firmware: STALL kini memakai ambang min(30%, 80% UMAX) agar bisa terpicu pada batas default 15%; MODE ke OL tidak lagi melompat ke nilai PWM lama; pesan error PWM disesuaikan. Uji regresi: `g++ -std=c++11 tests/fixes.cpp -o /tmp/dlfix && /tmp/dlfix`.
-- Belum dijalankan di sandbox: GUI (PySide6), kompilasi Due, perangkat keras.
+Uji PC tidak membuktikan perilaku USB atau motor nyata. Lihat [bukti lab dan batas verifikasi](RINGKASAN_PROYEK.md#10-status-verifikasi-di-hardware).

@@ -6,13 +6,13 @@ Rincian lengkap ada di `RINGKASAN_PROYEK.md`. Kalau ringkasan berbeda dengan kod
 
 ## Status saat ini
 - Firmware D2.0 dan protokol v1 **dibekukan**. Jangan diubah tanpa izin eksplisit.
-- Aplikasi desktop sedang **dibangun ulang** mengikuti `PROMPT_REBUILD_APP.md`.
+- Rebuild desktop B1–B4 sudah diterapkan. B5–B8 lulus uji PC dan review. B9 menyelaraskan dokumentasi dengan kode `31e34ed` (isi identik dengan B8). Bukti lab C1 berasal dari B6.
 
 ## Struktur
 - `firmware/DriveLab/` — DriveLab.ino (hardware), drivelab_core.h (logika, bisa diuji di PC), drivelab_proto.h
-- `app/` — dashboard.py, protocol.py, analysis.py (FOPDT, SIMC, metrik, prediksi)
+- `app/` — dashboard.py (GUI), serial_worker.py (antrean perintah), experiment.py (eksperimen dan Recorder), style.py dan icons/ (tampilan), protocol.py, analysis.py (FOPDT, SIMC, metrik, prediksi), test_protocol.py
 - `tools/` — drivelab_probe.py (Link serial + CLI), timeline.py, log_stats.py
-- `tests/` — core.cpp, fixes.cpp, test_analysis.py, bench_table.py, end_to_end.py, serial_gui.py
+- `tests/` — core.cpp, fixes.cpp, fake_port.py, test_worker.py, test_gui.py, test_analysis.py, bench_table.py, id_sequence.py, end_to_end.py, serial_gui.py
 - `runs/` — data eksperimen nyata (CSV 13 kolom F + session, JSON). Jangan dihapus atau diubah.
 
 ## Perangkat keras
@@ -22,19 +22,39 @@ Arduino Due, Programming Port (COM10, 115200; membuka port membuat Due reset). D
 `$payload*XX\n`, XOR, maks 120 byte. MCU→PC: F (50 Hz), S, I, A, E. PC→MCU: `C,id,VERB,...` dan `H` (heartbeat 5 Hz, timeout 1000 ms). Perintah huruf besar, case-sensitive. Detail di ringkasan bagian 5.
 
 ## Fakta hardware
-- Verified: koneksi, telemetri, OL CW/CCW, reversing, mode P, PI (saturasi), Benchmark P 200→500 dengan tabel terisi.
-- Duty 15% ≈ 600 RPM (±40 RPM/%, dari satu titik ukur).
-- Belum: PI mengikuti setpoint yang bisa dicapai, PD/PID, Step ID + SIMC, 5 mode × 3, watchdog cabut USB, STALL nyata, kalibrasi V/I, arus nominal motor, duty > 15%.
+- Terverifikasi pada rig lab dengan batas 15% — koneksi, telemetri, OL CW/CCW, reversing, STOP manual, CSV, P, PI, Benchmark P dan PI. Pada C1 (`e3c1268`), PI 450 RPM dengan Kp 0,5 dan Ki 1 mencapai 448,6 ± 14,6 RPM. Benchmark PI 200 → 450 selesai tiga kali.
+- H1 — **5 mode × 3** selesai dengan Ki = Kd = 0. Efek derivatif belum terbukti. Duty 15% ≈ 600 RPM memberi perkiraan kasar 40 RPM/%.
+- Step ID C1 — tiga ulangan lengkap, enam fit ditolak, tanpa usulan SIMC. Perkiraan τ ≈ 17 ms dari rise OL lebih kecil dari Ts 20 ms. Keputusan Haekal adalah tuning manual lewat Benchmark. Fitur dan ambang fit tetap.
+- Belum terverifikasi dari data lab — STOP di tengah Benchmark, penolakan 700 RPM, cabut USB, STALL nyata, V/I, ILIM, arus nominal, duty di atas 15%, peringatan B7 dan metadata akhir B8.
 
 ## Perintah uji (Windows)
-```
-.venv\Scripts\python.exe -m unittest discover -s app -p "test_*.py"
-.venv\Scripts\python.exe tests\test_analysis.py
-.venv\Scripts\python.exe tests\bench_table.py
-g++ -std=c++11 tests\core.cpp -o core.exe && core.exe
-g++ -std=c++11 tests\fixes.cpp -o fixes.exe && fixes.exe
-```
-`end_to_end.py` dan `serial_gui.py` butuh POSIX (WSL/Linux); belum bisa di Windows.
+
+Jalankan dari folder proyek setelah instalasi dengan `Mulai.cmd`. Gunakan PowerShell, Python dari `.venv` dan `g++` di PATH. Tidak perlu membuka COM10. Uji GUI memakai port palsu dan mengisolasi lokasi kunci aplikasi (`tests/test_gui.py:622`). Jika dashboard sedang terbuka, gunakan juga TEMP/TMP terpisah untuk proses uji seperti di bawah. Perintah ini memulihkan pengaturan terminal saat selesai.
+
+~~~powershell
+$py = '.\.venv\Scripts\python.exe'
+$oldTemp, $oldTmp = $env:TEMP, $env:TMP
+$dir = New-Item -ItemType Directory -Path (Join-Path $oldTemp ([guid]::NewGuid().ToString()))
+try {
+    $env:TEMP = $env:TMP = $dir.FullName
+    & $py -m unittest discover -s app -p "test_*.py"
+    & $py tests\test_worker.py
+    & $py tests\test_gui.py
+    & $py tests\test_analysis.py
+    & $py tests\bench_table.py
+    & $py tests\id_sequence.py
+    g++ -std=c++11 tests\core.cpp -o "$($dir.FullName)\core.exe"
+    if ($LASTEXITCODE -eq 0) { & "$($dir.FullName)\core.exe" }
+    g++ -std=c++11 tests\fixes.cpp -o "$($dir.FullName)\fixes.exe"
+    if ($LASTEXITCODE -eq 0) { & "$($dir.FullName)\fixes.exe" }
+} finally {
+    $env:TEMP, $env:TMP = $oldTemp, $oldTmp
+}
+~~~
+
+Periksa hasil setiap perintah. Pesan `Gagal menutup CSV: flush gagal` berasal dari simulasi kegagalan tulis di uji GUI. Pastikan hasil akhirnya `OK`. `id_sequence.py` membaca dua CSV ID tanggal 11 Desember dari `runs/`.
+
+Uji integrasi `end_to_end.py` dan `serial_gui.py` memerlukan POSIX (Linux/WSL). Perintah lengkap ada di README.
 
 ## Aturan kerja
 - Bukti dulu. Pisahkan fakta dan tafsiran. Bedakan implemented / tested / verified.

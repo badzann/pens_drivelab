@@ -1,6 +1,6 @@
-# PENS DriveLab D2: ringkasan lengkap proyek (untuk review dan pembuatan ulang)
+# PENS DriveLab D2 — ringkasan proyek dan bukti uji
 
-Dokumen ini merangkum seluruh proyek: tujuan, perangkat keras, firmware, protokol serial, aplikasi desktop, analisis, alat bantu, pengujian, status verifikasi, dan masalah yang diketahui. Isinya diambil dari kode sumber per 15-12-2026. Kalau dokumen ini berbeda dengan kode, yang benar adalah kode.
+Dokumen ini merangkum seluruh proyek: tujuan, perangkat keras, firmware, protokol serial, aplikasi desktop, analisis, alat bantu, pengujian, status verifikasi, dan masalah yang diketahui. Isinya diambil dari kode sumber per 15-12-2026 (`31e34ed`, isi sama dengan `b260514`). Rebuild desktop B1–B4 dan perbaikan B5–B8 sudah diterapkan. Firmware D2.0 dan protokol v1 tetap dibekukan. Kalau dokumen ini berbeda dengan kode, yang benar adalah kode.
 
 Penanda status yang dipakai di dokumen ini:
 - **implemented**: kodenya ada.
@@ -33,7 +33,7 @@ Aturan kerja proyek (dari CLAUDE.md):
 |---|---|
 | MCU | Arduino Due (SAM3X8E), Programming Port, COM10, 115200 baud. Membuka port membuat Due reset. |
 | Driver motor | IBT-2 / BTS7960. DIR = D2, PWM = D3 (`analogWrite` 8 bit). |
-| Pemetaan driver | CW: DIR=HIGH, PWM = 255 − duty. CCW: DIR=LOW, PWM = duty. Berhenti: DIR=LOW, PWM=0. |
+| Pemetaan driver | Untuk d = pembulatan u10 × 255/1000, CW memakai DIR HIGH dan PWM 255 − d, CCW memakai DIR LOW dan PWM d. Jika d = 0, DIR LOW dan PWM 0 (`drivelab_core.h:63–69`). |
 | Encoder motor | D50/D52, library `Encoder` (`ENCODER_OPTIMIZE_INTERRUPTS`). CPR 800, ESIGN −1. |
 | Sensor tegangan | A10, pembagi (30k+3,3k)/3,3k → VK = 10,0909. |
 | Sensor arus | ACS712 di A11. IOFF 1640,32 mV, ISENS 122,1 mV/A (185 mV/A × 3,3/5). Belum dikalibrasi. |
@@ -48,7 +48,7 @@ Fakta terverifikasi: duty 15% ≈ 600 RPM (sekitar 40 RPM per %). Arus nominal m
 ## 3. Struktur repositori
 
 ```
-pens_drivelab/
+pens-drivelab/
 ├─ firmware/
 │  ├─ DriveLab/            sketsa aktif D2.0
 │  │  ├─ DriveLab.ino      glue hardware: pin, ADC, encoder, tick, serial, UI lokal
@@ -57,7 +57,10 @@ pens_drivelab/
 │  ├─ D1_probe/            firmware D1 lama sebagai pembanding
 │  └─ tests/               host_test.cpp (uji core D1), run_tests.sh, sim/ (Arduino palsu + plant orde-1)
 ├─ app/
-│  ├─ dashboard.py         GUI utama
+│  ├─ dashboard.py         GUI, validasi, antrean telemetri, tabel dan plot
+│  ├─ serial_worker.py     SerialWorker, pembatalan dan prioritas STOP
+│  ├─ experiment.py        Experiment dan Recorder
+│  ├─ style.py, icons/     tema Qt dan ikon SVG
 │  ├─ protocol.py          encode/decode frame v1 (dipakai uji, fixture, dan kolom CSV)
 │  ├─ analysis.py          segmentasi, fit FOPDT, SIMC, metrik, prediksi
 │  ├─ make_fixture.py      generator fixture sintetis untuk uji parser
@@ -66,11 +69,16 @@ pens_drivelab/
 │  ├─ drivelab_probe.py    Link serial (dipakai GUI) + CLI: log / static / shell
 │  ├─ timeline.py          unwrap seq 16 bit / t_us 32 bit, deteksi sesi baru
 │  └─ log_stats.py         statistik CSV (V, I, RPM, perkiraan CPR dan tanda encoder)
-├─ tests/                  core.cpp, fixes.cpp, test_analysis.py, end_to_end.py, serial_gui.py, bench_table.py, data/
+├─ tests/
+│  ├─ core.cpp, fixes.cpp                  regresi D2
+│  ├─ fake_port.py, test_worker.py         serial palsu dan worker
+│  ├─ test_gui.py, test_analysis.py        dashboard dan analisis
+│  ├─ bench_table.py, data/, id_sequence.py replay CSV BENCH dan ID
+│  └─ end_to_end.py, serial_gui.py         integrasi POSIX
 ├─ runs/                   hasil eksperimen (CSV + JSON + metrics.json)
 ├─ Mulai.cmd               peluncur Windows (buat .venv, pip install, jalankan dashboard)
 ├─ requirements.txt        PySide6>=6.7,<7; pyqtgraph>=0.13.7,<0.15; pyserial==3.5; numpy>=1.26,<3; scipy>=1.12,<2
-├─ README.md, CLAUDE.md
+└─ README.md, CLAUDE.md, RINGKASAN_PROYEK.md
 ```
 
 Build firmware memakai `arduino:sam@1.6.12`, Encoder@1.4.4, dan LiquidCrystal@1.0.7, dengan FQBN `arduino:sam:arduino_due_x_dbg`. Binary bawaan sengaja dihapus karena tidak bisa diverifikasi, jadi firmware harus dikompilasi sendiri.
@@ -201,104 +209,76 @@ Kode ack: 0 OK, 2 UNKNOWN_VERB, 3 BAD_ARG, 4 OUT_OF_RANGE, 5 WRONG_STATE, 6 LOCK
 
 ---
 
-## 6. Sisi PC: Link serial (`tools/drivelab_probe.py`)
+## 6. Komunikasi serial dan worker
 
-- `open_port(name)`: pyserial 115200 dengan timeout baca 0,05 s dan timeout tulis 1 s. Port `exec:<prog>` dipakai untuk simulator lewat stdin/stdout.
-- `Link`:
-  - Thread pembaca memisah baris dan memvalidasi XOR. Frame F masuk antrean `fq`, frame A masuk `acks` (dengan Condition), frame S masuk dict `status`, frame I masuk `ident`, frame E masuk `events`. `E,BOOT` menaikkan `epoch`.
-  - Thread heartbeat mengirim H 5 Hz setelah connect.
-  - `command(verb,*args, retries=3, timeout=0.25)` **memblok** sampai ack datang (maksimal sekitar 0,75 s), dengan id yang sama untuk setiap retry.
-  - `connect()`: tunggu frame I (3 s), kirim HELLO 1, aktifkan heartbeat, lalu kirim CAL dari `calibration.json`.
-- CLI:
-  - `log`: rekam N detik ke CSV dan hitung frame yang hilang.
-  - `static`: kurva statis OL, naik lalu turun per langkah duty, dengan rata-rata di akhir setiap tahan → `_summary.csv`.
-  - `shell`: perintah interaktif.
-- `Timeline`: unwrap seq dan t_us, menghitung frame yang hilang. Sesi baru terdeteksi saat epoch berubah, seq atau waktu tidak naik, atau loncatan besar.
+### Link dan sesi
+
+- `tools/drivelab_probe.py:115–228` membuka port pada 115200 baud (timeout baca 50 ms, tulis 1 s). Thread pembaca memvalidasi XOR, mengantrekan F di `fq`, memisahkan ACK (A), status (S), identitas (I) dan event (E). BOOT menaikkan nomor sesi internal `epoch`.
+- `tools/drivelab_probe.py:229–283` mengirim H tiap 0,2 s setelah HELLO berhasil. Heartbeat dan perintah berbagi kunci saat menulis satu frame. `Link.command` melepas kunci sebelum menunggu ACK lewat `Condition`. Maksimal tiga percobaan dengan ID yang sama dan waktu tunggu 250 ms per percobaan. Penulisan yang macet bisa menambah waktu dan menunda H.
+- Sebelum menulis, termasuk saat mencoba ulang, Link memeriksa pembatalan dan `epoch`. ACK yang sudah masuk mendapat prioritas jika sesinya masih sama. ACK lama tidak mengesahkan perintah di sesi baru.
+- `tools/timeline.py` menangani rollover `seq` 16 bit dan `t_us` 32 bit, menghitung sampel yang hilang dan mendeteksi pergantian sesi.
+
+### Jalur perintah dashboard
+
+`app/serial_worker.py:26–184` menjalankan koneksi dan batch perintah pada thread terpisah. GUI menerima sinyal Qt `linkUp`, `linkDown` dan `done(tag, ok, pesan, kegagalan)`. Kegagalan membawa jenis dan nama perintah jika tersedia. STOP, ABORT dan penutupan koneksi diprioritaskan, membangunkan penunggu ACK dan membatalkan antrean biasa. START yang masih mengantre tidak dijalankan setelah STOP. Perintah yang sudah terkirim tetap perlu dihentikan di firmware.
+
+Saat tersambung, Link menunggu I hingga 3 detik, mengirim HELLO 1, mengaktifkan H dan mengirim CAL dari `calibration.json` bila tersedia. Worker meminta status dan memeriksa identitas D2.0 serta protokol. Dashboard mengosongkan antrean F awal dan memulai Timeline baru (`app/dashboard.py:507–529`). Kalibrasi bersifat volatil.
+
+CLI menyediakan `shell`, `log` dan `static` (kurva naik/turun dan `_summary.csv`). Tutup koneksi GUI sebelum memakai port yang sama. `exec:` hanya untuk fixture pengujian.
 
 ---
 
-## 7. Aplikasi desktop (`app/dashboard.py`)
+## 7. Aplikasi desktop
 
-Satu jendela `Dashboard(QWidget)` dengan tema gelap. `QTimer` 40 ms menjalankan `poll()`. **Semua perintah serial dijalankan di thread GUI.**
+### 7.1 Jendela, kontrol manual dan grafik
 
-### 7.1 Header
-- Combo port (hasil `comports()` ditambah COM10) dan tombol **Hubungkan / putus**.
-- Baris status: `STATE · MODE · DIR · SP · fault`.
+- `app/dashboard.py:975–993` memakai `QLockFile` pada `pens_drivelab.lock` di direktori sementara Qt. Saat berganti versi, tutup dashboard lama lalu buka `Mulai.cmd` lagi.
+- `app/dashboard.py:174–254` menampilkan status dan pembacaan RPM bertanda, duty, V serta mA. Blok kiri berisi Gerak, Batas dan Kontroler. Isian bisa digulir. Pilihan port, **Hubungkan/Putuskan**, **START/STOP**, **Terapkan kontrol**, **Clear fault** dan **Rekam CSV** tetap di luar area gulir.
+- Nilai awal formulir meliputi SP 450 RPM, PWM OL 10%, batas 15%, Kp 0,5, Ki dan Kd nol, filter D 60 ms dan anti-windup ON. Saat terhubung, mode, arah, gain, filter dan AW mengikuti status S. Isian yang tidak berlaku untuk mode aktif dinonaktifkan.
+- `app/dashboard.py:570–669` memeriksa IDLE dan |RPM| < 30 untuk START. **Terapkan kontrol** mengirim CAL UMAX saat IDLE, lalu GAINS, TF, AW, SP, MODE, DIR dan PWM untuk OL. START mengirim pengaturan dulu. STOP membatalkan eksperimen. Rekaman manual tetap berjalan hingga **Selesai merekam**, putus, gagal atau aplikasi ditutup.
+- `app/dashboard.py:277–382, 400–408` menampilkan tab **Live** (PV/SP dan duty efektif `u10/10`) dan **Eksperimen**. Ikon hapus muncul saat kursor di atas grafik, di kiri bawah dekat **A**. Di Live kedua grafik berbagi riwayat sehingga keduanya kosong bersama. Di Eksperimen hanya kurva dan legenda yang dibersihkan. Tabel, hasil teks dan CSV tetap ada.
 
-### 7.2 Panel kiri (kontrol manual)
-- Angka RPM besar, ditambah `PWM % · V · mA`.
-- Isian:
-  - Mode (OL/P/PI/PD/PID)
-  - Arah (Forward/CW, Reverse/CCW)
-  - Setpoint 0..3500 RPM
-  - PWM manual (%)
-  - Batas duty (%), default 15
-  - Kp, Ki, Kd
-  - Filter D (ms)
-  - Anti-windup ON/OFF
-- **Terapkan kontrol** (`apply`):
-  - Mengirim `CAL UMAX` (hanya saat IDLE), lalu GAINS, TF, AW, SP, MODE, DIR, dan PWM (kalau OL).
-  - Ditolak kalau sedang ada eksperimen atau PWM melebihi batas.
-- **START/STOP** (satu tombol, berganti warna):
-  - START: harus IDLE dan \|rpm\| < 30, lalu `apply()` dan `START`.
-  - STOP: mengirim STOP. Kalau ada eksperimen, eksperimen dibatalkan dan rekaman ditutup saat motor sudah IDLE dan u = 0.
-- **Clear fault**: mengirim CLEAR.
-- **Rekam CSV**: rekaman manual `runs/<stamp>_manual.csv` + `.json`. Tidak bisa dipakai selama eksperimen.
+### 7.2 Telemetri dan penghentian
 
-### 7.3 Tab Live
-- Plot kecepatan (PV dan Setpoint) dan plot duty (%), dengan buffer 1500 sampel (30 s).
+`poll()` berjalan tiap 40 ms. Dashboard mengolah antrean F 50 Hz untuk CSV dan eksperimen, menyimpan 1500 sampel grafik (sekitar 30 detik) dan memperbarui tampilan. Jika Link mati, F berhenti lebih dari 2 s atau Timeline mendeteksi sesi baru, koneksi dihentikan, pekerjaan dibatalkan dan pengguna perlu menghubungkan ulang. Tidak ada pelanjutan otomatis.
 
-### 7.4 Tab Benchmark / Auto-Tune
-Isian:
-- Baseline ID tambahan (%), dipisah koma
-- Benchmark baseline/step RPM (default 1000/2500)
-- ID atau OL baseline/step % (default 5/15)
-- Durasi tiap fase ID, default 6 s
-- Auto-tune untuk PI/PID
-- Preset Agresif/Seimbang/Konservatif (τc/θe = 1/2/4)
-- Checkbox "Prediksi dengan kuantisasi PWM dan encoder"
+Setelah STOP, dashboard menunggu ACK dan F yang diterima sesudahnya dengan duty nol dan status IDLE atau FAULT untuk melepas status tunggu. Penutupan normal rekaman eksperimen dengan `user_stop` mensyaratkan IDLE. Frame IDLE lama di antrean tidak cukup. Tunggu poros berhenti secara fisik (`app/dashboard.py:876–956`).
 
-Tombol:
-- **Benchmark 3×** (`experiment("BENCH")`):
-  - Syarat: IDLE dan tidak ada rekaman manual.
-  - Mengirim `CAL UMAX`, `DIR 0` (benchmark selalu CW), MODE, TF, AW, GAINS.
-  - Setiap ulangan: SP = base (dan PWM = ub kalau OL), buka rekaman, `TEST BEGIN BENCH`.
-  - Fase 1 berjalan 6 s, lalu `TEST PHASE 2` + SP = step (atau PWM = us) selama 12 s, lalu `TEST END`, rekaman ditutup.
-  - Metrik dihitung, kurva fase 2 ditumpuk di grafik, dan `*.metrics.json` disimpan.
-  - Ulangan berikutnya dimulai setelah IDLE dan \|rpm\| < 30. Total 3 ulangan, lalu hasil rerata ± SD.
-- **5 mode × 3** (`suite`): urutan 5 mode diacak, masing-masing menjalankan Benchmark 3× dengan gain yang sama dari panel.
-- **Step ID + SIMC 3×** (`experiment("ID")`):
-  - Mode OL, arah sesuai pilihan.
-  - Setiap ulangan: fase 1 PWM = ub (hold), fase 2 PWM = us (hold), fase 3 kembali ke ub (hold).
-  - Setelah 3 ulangan, `tune()` dijalankan. Kalau ada baseline tambahan, urutan diulang di titik-titik itu dengan amplitudo step yang sama.
-  - Model yang dipilih adalah yang rerata RPM-nya paling dekat 2000 RPM.
-  - Prediksi SIMC digambar dengan garis putus-putus. Usulan disimpan, dan teks berisi K, τ, θ, R², gain, prediksi OS, dan settling.
-- **Terapkan usulan** (`accept`): harus IDLE dan sudah ada usulan, lalu dialog konfirmasi, lalu `GAINS` + `MODE` (2 = PI atau 4 = PID), dan isian panel diperbarui. Tidak menjalankan motor.
+### 7.3 Benchmark dan Step ID
 
-Tabel metrik (kolom Mode, Rise, OS, Settling, Error RPM, IAE, TV duty):
-- Satu baris `<MODE> #n` setiap ulangan selesai.
-- Satu baris `<MODE> rerata` (rerata ± SD) setelah 3 ulangan.
-- Perubahan ini dibuat 14-12-2026 bersama uji regresi `tests/bench_table.py`.
+Syarat awal berupa IDLE, |RPM| < 30, tanpa rekaman manual dan tanpa operasi motor tertunda. Validasi ada di `app/dashboard.py:718–780`.
 
-Teks hasil: rerata ± SD semua metrik per mode.
+- **Benchmark 3×** menjalankan mode pilihan tiga kali dalam arah CW (DIR 0). Baseline 6 s dan step 12 s. Bawaan 200 → 450 RPM untuk loop tertutup dan 5 → 15% untuk OL.
+- **3A** membatasi step RPM untuk Benchmark loop tertutup dan paket lima mode. Perkiraan maksimum = 40 × batas duty dalam persen. Di atas 90% maksimum muncul peringatan dan di atas maksimum permintaan ditolak. Pada batas 15%, 540 RPM lolos, 541–600 mendapat peringatan, 601 ke atas ditolak. OL tunggal dan ID memakai validasi duty. Semua jalur memeriksa step RPM > baseline.
+- **5 mode × 3** mengacak urutan blok lima mode dengan tiga ulangan per blok. Satu set gain berlaku untuk seluruh paket. Peringatan Ki nol (PI/PID) dan Kd nol (PD/PID) bisa muncul bersama peringatan RPM, termasuk jika OL mendapat giliran pertama. Peringatan tidak membatalkan pengujian.
+- **4A** menampilkan Mode, Rise, OS, Settling, RPM akhir, Error (RPM), IAE dan TV duty. OL menampilkan **—** untuk tiga kolom terakhir. `N/A` menandai nilai yang tidak berhingga atau tidak terdefinisi. RPM akhir = step − error_rpm. Tabel menambah baris per ulangan dan rerata ± simpangan baku sampel setelah tiga ulangan. Berkas `.metrics.json` menyertakan `mode` dan tetap menyimpan kunci lama (`app/dashboard.py:830–851` dan `app/experiment.py:215–224`).
+- **Step ID + SIMC 3×** memakai OL sesuai arah pilihan. Tiap ulangan menjalankan baseline → step → baseline, bawaan 5 → 15 → 5% dengan tiap fase 6 s (rentang 3–60 s). Baseline tambahan dipisah koma. Amplitudo step dipertahankan dan semua titik harus memenuhi batas duty.
+- Setelah tiga ulangan per titik dan hasil fit valid, aplikasi memilih model dengan rerata RPM baseline terdekat ke 2000 RPM. Ini acuan pemilihan model. Preset Agresif/Seimbang/Konservatif memakai τc/θe = 1/2/4. Prediksi PI/PID dapat menyertakan kuantisasi PWM dan encoder. **Terapkan usulan** meminta konfirmasi saat IDLE, lalu mengirim GAINS dan MODE. START terpisah (`app/experiment.py:231–259` dan `app/dashboard.py:853–875`).
 
-### 7.5 `poll()` setiap 40 ms
-- Telemetri dianggap putus kalau thread Link mati atau tidak ada frame lebih dari 2 s. Aplikasi lalu memutus koneksi dan memberi pesan.
-- Untuk setiap frame F:
-  - `Timeline.add`: kalau terdeteksi sesi baru (MCU reset), aplikasi memutus koneksi.
-  - Frame ditulis ke CSV kalau sedang merekam.
-  - `advance()` dijalankan kalau ada eksperimen. Exception apa pun membatalkan eksperimen (`ABORT`) dan pesannya ditampilkan di baris status.
-- Plot dan label diperbarui.
+### 7.4 Urutan eksperimen
 
-Error ditampilkan di label bawah: setiap callback tombol dibungkus try/except.
+`app/experiment.py:127–224` menunggu konfirmasi setup dan baseline (SP, ditambah PWM untuk OL/ID) sebelum membuka berkas dan mengirim TEST BEGIN. Peralihan fase mengirim TEST PHASE disertai SP atau PWM. Penanda perubahan (bit 256) yang tiba sebelum ACK disimpan. Transisi menunggu ACK dan durasi fase.
 
-### 7.6 Berkas keluaran (`runs/`)
-- `<YYYYmmdd-HHMMSS-ffffff>_<manual|BENCH|ID>.csv`: 13 kolom F ditambah `session`.
-- `.json` metadata: source (hardware/fixture), test_type, firmware (I), status (S), kalibrasi, parameter protokol eksperimen, session.
-- `.metrics.json` untuk setiap ulangan BENCH.
+Batas tunggu fase atau penanda 2 s diperiksa saat F diproses menggunakan jam monoton PC atau selisih waktu MCU. Fase tak terduga, FAULT, hilangnya sampel atau interval di luar 10–35 ms membatalkan eksperimen. Aplikasi meminta ABORT saat masih terhubung. Pada akhir normal, CSV berhenti di batas sampel. Hasil baru diproses setelah ACK TEST END. Ulangan berikutnya menunggu IDLE dan |RPM| < 30.
 
-### 7.7 Kalibrasi
-`calibration.json` (opsional) di folder proyek, misalnya `{"CPR":800,"ESIGN":-1}`, dikirim sebagai CAL saat connect. Kalibrasi volatil: setiap kali port dibuka, Due reset ke nilai bawaan.
+### 7.5 Berkas keluaran
+
+`runs/<YYYYmmdd-HHMMSS-ffffff>_<manual|BENCH|ID>.csv` menyimpan `seq,t_us,st,md,dr,sp,rpm10,pv10,dcnt,u10,v_mV,i_mA,fl,session`. Metadata `.json` berisi `source`, `started_at`, `test_type`, `firmware`, `status`, `calibration`, `protocol` dan `session`. Status S adalah salinan saat membuka berkas. Periksa mode eksperimen pada `protocol` dan kolom `md` di F karena status S bisa tertinggal.
+
+`Recorder` memakai file sementara dan `os.replace` untuk memperbarui metadata sekali per rekaman (`app/experiment.py:31–100`). Hasil analisis BENCH tersimpan terpisah di `.metrics.json`.
+
+Di rekaman baru, dashboard menambahkan objek `"end"` ke `.json` setelah CSV ditutup. Isinya `reason`, `message` (bisa kosong), dan `ended_at` (waktu lokal PC, `YYYYmmdd-HHMMSS-ffffff`).
+
+| `reason` | Artinya |
+|---|---|
+| `completed` | Firmware mengonfirmasi `TEST END` untuk satu ulangan. Analisis masih bisa menolak datanya. |
+| `user_stop` | Operator menekan STOP saat eksperimen. Aplikasi menunggu konfirmasi STOP dan telemetri baru IDLE dengan duty nol. |
+| `abort` | Aplikasi membatalkan rekaman, misalnya karena fase hilang, fault atau gagal menulis CSV. Lihat `message`. |
+| `disconnected` | Koneksi diputus, telemetri terputus atau MCU memulai sesi baru. |
+| `manual_stop` | Operator memilih **Selesai merekam** pada rekaman manual. |
+| `app_closed` | Jendela ditutup ketika rekaman masih aktif. |
+
+`"end"` bisa tidak ada pada data lama, rekaman aktif, aplikasi yang berhenti mendadak atau kegagalan penyimpanan. Jangan menyimpulkan penyebabnya dari ketiadaan kunci ini.
 
 ---
 
@@ -311,10 +291,10 @@ Error ditampilkan di label bawah: setiap callback tombol dibungkus try/except.
 - `identify(rows, phase)`: fit FOPDT `y = y0 + K·Δu·(1−e^{−(t−θ)/τ})` dengan least_squares.
   - Satuan y = RPM/40, u dalam %.
   - Batas: τ 0,02..5 s, θ 0..0,5 s.
-  - Ditolak kalau Δu < 1%, arah salah, respons terlalu kecil, R² < 0,95, atau durasi < 5τ.
+  - Ditolak kalau |Δu| < 1%, arah salah, respons terlalu kecil, R² < 0,95, atau durasi < 5τ.
 - `tune(runs, pid, factor)`:
   - Perlu 3 ulangan. Setiap ulangan di-fit pada fase 2 (naik) dan fase 3 (turun).
-  - Ditolak kalau CV τ ≥ 15%.
+  - Ditolak kalau CV sampel τ ≥ 15% pada salah satu arah.
   - K, τ, θ dirata-rata. θe = θ + Ts/2 = θ + 0,01.
   - SIMC: `Kc = τ/(K(τc+θe))` dengan τc = factor·θe, dan `Ti = min(τ, 4(τc+θe))`.
   - PID: `Td = θe/3`, bentuk seri dikonversi ke paralel: `Kp = Kc(1+Td/Ti)`, `Ki = Kc/Ti`, `Kd = Kc·Td`.
@@ -335,55 +315,79 @@ Referensi: Skogestad (2003). Grimholt & Skogestad (2013).
 
 ## 9. Pengujian
 
-| Uji | Isi | Status di Windows (mesin user) |
+Perintah lengkap ada di [README](README.md#uji-pc-di-windows). Berikut cakupan uji PC pada kode B8. Hasil ini terpisah dari pengujian motor.
+
+| Berkas | Cakupan | Hasil Windows |
 |---|---|---|
-| `app/test_protocol.py` | Frame emas, potongan chunk dan pemulihan, field tidak valid, fixture cocok dengan CSV | Lulus |
-| `tests/test_analysis.py` | Clock/segmen, fit + metrik, menolak data datar | Lulus |
-| `tests/core.cpp` (core D2) | Fault STALL, OVERCURRENT, UNDERVOLT, OVERVOLT, ENC_SIGN, REV_TIMEOUT, OVERRUN + clear; 5 mode, limit, reverse, stop, watchdog, tanda | Lulus |
-| `tests/fixes.cpp` | STALL pada limit 15%, MODE→OL tanpa lompatan, PWM 151 ditolak | Lulus |
-| `firmware/tests/host_test.cpp` | Uji core D1 (141 cek) | Lulus tanpa sanitizer. ASan/UBSan tidak tersedia di MinGW. |
-| `tests/bench_table.py` | Replay 2 CSV benchmark asli: tabel terisi per ulangan + baris rerata | Lulus |
-| `tests/end_to_end.py` | Sketsa dikompilasi dengan Arduino palsu (`sim/drive_main.cpp`) dan dijalankan lewat GUI asli: start/stop/CSV, ID → usulan → accept, BENCH → 3 metrics | **Tidak bisa jalan di Windows** (butuh `poll.h`/POSIX) |
-| `tests/serial_gui.py` | pyserial lewat PTY → GUI: dua arah, STOP, CSV | **Tidak bisa jalan di Windows** (butuh `pty`) |
+| `app/test_protocol.py` | Frame, checksum, pemulihan dan fixture | 4 lulus |
+| `tests/test_worker.py` | Port palsu, ACK, heartbeat, pembatalan, prioritas STOP dan sesi | 12 lulus |
+| `tests/test_gui.py` | Kontrol, grafik, lock terisolasi, fase, kehilangan F, kesalahan I/O, metadata akhir | 42 lulus |
+| `tests/test_analysis.py` | Segmen, fit, metrik dan penolakan data datar | 3 lulus |
+| `tests/bench_table.py` | Replay dua CSV OL, baris per ulangan dan rerata, tanda — dan RPM akhir | Lulus |
+| `tests/id_sequence.py` | Replay dua CSV ID dari `runs/`, urutan perintah dan pemisahan rekaman | Lulus |
+| `tests/core.cpp` dan `tests/fixes.cpp` | Core D2, fault, reversing, STOP, STALL pada batas 15%, transisi OL dan penolakan PWM di atas limit | Keduanya lulus |
+
+`firmware/tests/host_test.cpp` menguji D1. Sanitizer di `firmware/tests/run_tests.sh` dan integrasi `tests/end_to_end.py` (ID dan BENCH) serta `tests/serial_gui.py` (PTY) memakai Linux/WSL. Belum dijalankan dalam verifikasi B9.
 
 ---
 
 ## 10. Status verifikasi di hardware
 
-| Fitur | Status |
+### Fakta dari lab
+
+- Sesi awal membuktikan koneksi, telemetri, OL CW/CCW, reversing, P, PI dengan saturasi dan tabel Benchmark P 200 → 500 RPM.
+- **H1, 15 Desember 2026 pukul 09.59.35–10.03.53** — 15 hasil BENCH berurutan di `runs/` mendukung keberhasilan **5 mode × 3** (OL, PI, PID, P, PD). Gain yang tercatat Kp 0,5, Ki = Kd = 0. Sesi ini menguji urutan mode. Efek I dan D tidak bisa dibandingkan dari data ini.
+- **C1, 15 Desember 2026 pukul 11.31–11.36**, versi B6 `e3c1268`, batas 15%. Ringkasan berikut mengacu pada `runs/20261215-113110-293142_manual.csv` dan berkas BENCH/ID sesi tersebut.
+
+| Uji C1 | Hasil dari rekaman |
 |---|---|
-| Koneksi, telemetri F/S, OL CW/CCW, reversing | verified |
-| Mode P dan PI (saturasi di 15%) | verified |
-| Benchmark 3× mode P (target 200→500 RPM), tabel terisi | Teramati 14-12-2026 (respons sekitar 117 RPM, error sekitar 383 RPM, sesuai dugaan untuk P saja) |
-| PI mengikuti setpoint yang bisa dicapai | belum |
-| PID, PD | belum |
-| Step ID + SIMC, Terapkan usulan | belum (ada CSV ID di `runs/` dari 11-12, hasil belum ditinjau) |
-| 5 mode × 3 | belum |
-| Watchdog cabut USB (COMM), STALL nyata | belum |
-| Kalibrasi V/I, ILIM, arus nominal motor, duty > 15% | belum |
+| Koneksi dan rekaman manual | 4059 frame dalam sekitar 81 s, interval 20 ms tanpa celah seq. CSV dan JSON tersimpan. |
+| OL, STOP dan arah | Pada 10% sekitar 375–384 RPM. Empat STOP mencapai IDLE dan duty nol dalam 0,08–0,10 s. Poros masih meluncur 26–68 RPM saat IDLE. REVERSING sekitar 0,38 s. |
+| PI 450 RPM | Kp 0,5 dan Ki 1. Keadaan stabil 448,6 ± 14,6 RPM, sampel 420–480 RPM. Duty sekitar 11,7%, maksimum 12,1%. |
+| Benchmark PI 200 → 450 | Tiga hasil. Rise 1,55–1,70 s, OS 0%, settling 2,6–3,0 s, error 0,1–0,3 RPM, IAE sekitar 6,4 dan saturasi 0%. |
+| Step ID | Tiga ulangan lengkap. Evaluasi terpisah atas enam fit memberi R² naik 0,915–0,920 dan turun 0,680–0,686. τ mencapai batas bawah 0,020 s. Semua ditolak dan tidak ada usulan SIMC. |
+
+### Tafsiran dan keputusan
+
+Run OL 09.59.35 memberi rise 10–90% sekitar 38 ms pada 5 → 15%. Dengan asumsi respons orde satu, τ ≈ 38/2,2 ≈ 17 ms. Ini perkiraan kasar yang lebih pendek dari Ts 20 ms. Data mendukung dugaan bahwa respons terlalu cepat untuk model dan sampling saat ini. Penyebab pastinya belum terbukti.
+
+Haekal menetapkan **tuning manual berbasis Benchmark**. Step ID dan SIMC tetap tersedia. Batas bawah τ 20 ms dan ambang R² 0,95 tetap berlaku (`app/analysis.py:37–78`).
+
+### Yang belum terbukti dan kriteria uji berikutnya
+
+- Penolakan step 700 RPM baru dilaporkan secara lisan. Pada batas 15% dan mode PI, simpan bukti pesan penolakan. Lulus bila motor tetap IDLE dan tidak ada rekaman baru.
+- STOP di tengah Benchmark belum terbukti di lab. Lulus bila tidak ada ulangan lanjutan, duty turun ke nol, status IDLE, poros berhenti dan JSON baru mencatat `user_stop`.
+- Uji gangguan USB hanya dalam kondisi lab yang disetujui pendamping. Periksa penghentian motor, fault COMM saat watchdog berlaku, penutupan rekaman dengan `disconnected` dan tidak ada START otomatis setelah tersambung ulang.
+- Peringatan gain nol B7 dan metadata B8 belum diuji di hardware. Periksa bahwa peringatan muncul sesuai mode dan satu ulangan lengkap mencatat `completed`. Bukti C1 berasal dari versi sebelum kedua perubahan itu.
+- Efek Kd nonnol pada PD/PID, penerapan usulan SIMC nyata, STALL fisik, kalibrasi V/I, ILIM dan arus nominal belum terverifikasi. Pertahankan batas 15%.
 
 ---
 
-## 11. Masalah yang diketahui dan poin review
+## 11. Hasil review dan batasan
 
-Setiap poin ditandai jenisnya: **[fakta]** atau **[tafsiran]**.
+Kode C1–C5 di tabel adalah nomor temuan review. Sesi lab C1 di bagian 10 memiliki penomoran terpisah.
 
-1. **[fakta] Perintah serial memblok thread GUI.** `Link.command` menunggu ack sampai 3 × 0,25 s per perintah. `apply()` mengirim 6–8 perintah berurutan dari thread GUI, sehingga UI bisa tampak "not responding" kalau ack lambat atau hilang. Perintah selama eksperimen (`advance` → `cmd`) juga dijalankan dari `poll()`. Kandidat perbaikan arsitektur: worker thread / antrean perintah.
-2. **[fakta] Tidak ada pencegahan dua instance aplikasi.** Pada 14-12 dua jendela terbuka bersamaan. Instance lama memegang COM10 sehingga instance baru tidak menghasilkan rekaman.
-3. **[fakta] Target benchmark default (1000→2500 RPM) tidak bisa dicapai pada limit 15% (≈ 600 RPM).** Benchmark OL 11-12 menghasilkan error ≈ 1900 RPM dan saturasi 100%. Default GUI atau validasi target perlu ditinjau.
-4. **[fakta] Benchmark OL** memakai duty ub/us, tetapi metrik error dan IAE dihitung terhadap target RPM, sehingga hasilnya hanya bermakna kalau duty adalah invers kurva statis.
-5. **[fakta] BENCH selalu memaksa DIR 0.** ID memakai arah pilihan.
-6. **[fakta] Durasi fase BENCH di-hardcode** (6 s / 12 s). Durasi ID memakai isian "Durasi tiap fase".
-7. **[fakta] Kalibrasi volatil.** Membuka port membuat Due reset, dan CAL dikirim ulang dari `calibration.json`.
-8. **[fakta] Antrean event firmware (8)** membuang event kalau penuh.
-9. **[fakta] `host_test.cpp` menguji core D1, bukan D2.** Core D2 diuji oleh `tests/core.cpp` dan `tests/fixes.cpp`.
-10. **[fakta] Kemampuan uji di Windows terbatas.** Uji end-to-end dan sanitizer butuh Linux/WSL, yang belum terpasang.
-11. **[fakta] Folder proyek belum berupa repositori git.**
-12. **[tafsiran] Penormalan 40 RPM/% di firmware dan analisis** diambil dari satu titik (15% ≈ 600 RPM). Kalau kurva statis tidak linier atau ada deadband, skala error dan gain akan bergeser.
+| Temuan | Hasil perbaikan dan bukti PC |
+|---|---|
+| R1, C5 | Setup dan baseline harus dikonfirmasi sebelum membuka CSV dan mengirim BEGIN. Callback yang dibatalkan tidak memulai ulangan. Lihat `app/experiment.py:127–139` dan `tests/test_gui.py:294`. |
+| R2, C1, C4 | STOP memutus tunggu ACK dan mencegah retry serta START yang masih mengantre. Heartbeat diuji saat ACK hilang (`tests/test_worker.py:82–137`). |
+| R3, C3 | Batas waktu fase dan penanda, deteksi gap, reset dan putus. Eksperimen tidak dilanjutkan otomatis (`tests/test_gui.py`). |
+| R4, R5 | Kegagalan berkas tidak menghalangi penghentian. STOP berulang menunggu IDLE baru dan tidak menutup rekaman manual (`tests/test_gui.py:376–494`). |
+| C2 | Uji kunci memakai lokasi sementara sendiri (`tests/test_gui.py:621–622`). |
+| K1–K3 | ACK sesi sama yang sudah tiba dipakai, jenis kegagalan dikirim terpisah dan penutupan ganda tidak mengulang linkDown (`tests/test_worker.py:138–172`). |
+| K4 | Fase 0 sesudah fase aktif dilaporkan sebagai penghentian oleh firmware (`tests/test_gui.py:354`). |
+| C6, C7, C8 | B8 mencatat akhir rekaman baru. B9 memperbarui dokumentasi. Penolakan fit dipertahankan sesuai keputusan tuning manual. |
+
+**Batasan yang masih relevan**
+
+- `status` di JSON bisa tertinggal walau setup sudah dikonfirmasi. Bandingkan dengan `protocol` dan telemetri aktif. Penyebab berakhirnya run 09.59.08 belum diketahui.
+- Tooltip duty di `app/dashboard.py:61–62` menyamakan duty dengan waktu D3 bernilai tinggi. Pada CW dan duty nonnol berlaku pembalikan di `firmware/DriveLab/drivelab_core.h:63–69`. Grafik menampilkan perintah efektif motor.
+- K5 masih berupa catatan review. `Recorder.close` memiliki nilai bawaan `manual_stop`. Saat memeriksa pemanggil baru, pastikan alasan yang dikirim sesuai jalur penghentian.
+- Skala 40 RPM/% hanya perkiraan dari titik 15% sekitar 600 RPM. Deadband dan beban dapat memengaruhi hasil. Kalibrasi hilang saat reset. Antrean event firmware dapat membuang event saat penuh.
 
 ---
 
-## 12. Jika aplikasi dibuat ulang: hal yang wajib dipertahankan
+## 12. Perilaku yang wajib dipertahankan
 
 - Kompatibel dengan protokol v1 seperti di bagian 5. Perubahan protokol harus disebutkan secara eksplisit.
 - Keselamatan:
@@ -405,5 +409,5 @@ Setiap poin ditandai jenisnya: **[fakta]** atau **[tafsiran]**.
 
 1. Tinjau desain firmware (state machine, kontrol, fault), protokol, dan aplikasi. Pisahkan **fakta** (kutip file dan baris) dari **tafsiran**.
 2. Nilai poin di bagian 11. Mana yang bug, mana yang keputusan desain?
-3. Usulkan arsitektur aplikasi baru, misalnya thread I/O terpisah dari GUI, tanpa mengubah perilaku yang sudah verified. Sebutkan setiap usulan yang mengubah protokol atau firmware.
+3. Periksa jalur STOP, pembatalan perintah dan kompatibilitas data lama. Minta persetujuan sebelum mengubah arsitektur, protokol atau firmware.
 4. Susun rencana uji: uji PC (termasuk cara menjalankan end-to-end di Windows) dan langkah uji lab dengan kriteria lulus yang jelas.
