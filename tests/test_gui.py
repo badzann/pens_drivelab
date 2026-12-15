@@ -14,7 +14,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dashboard import Dashboard, QApplication, single_instance  # noqa: E402
+from dashboard import Dashboard, QApplication, pwm_wave, single_instance  # noqa: E402
 from fake_port import FakePort  # noqa: E402
 from drivelab_probe import Sample  # noqa: E402
 from test_worker import Pump, app  # noqa: E402,F401
@@ -629,6 +629,33 @@ class DashboardTests(unittest.TestCase):
             reopened = single_instance()
             self.assertIsNotNone(reopened)
             reopened.unlock()
+
+class PwmWaveTests(unittest.TestCase):
+    """Panel ilustrasi PWM: lebar pulsa = duty efektif hasil rumus firmware mapDrive."""
+
+    def test_pulse_width_follows_firmware_quantization(self):
+        for u10, counts in ((100, 26), (150, 38), (1000, 255), (1, 0), (0, 0)):
+            xs, ys, fraction = pwm_wave(u10)
+            self.assertAlmostEqual(fraction, counts / 255, msg=u10)
+            self.assertEqual(xs[0], 0)
+            self.assertEqual(xs[-1], 3, "tiga periode 1 ms")
+            self.assertTrue(set(ys) <= {0, 1})
+            if 0 < counts < 255:
+                self.assertAlmostEqual(xs[2] - xs[1], fraction, msg="lebar HIGH periode pertama")
+            elif counts == 255:
+                self.assertEqual(set(ys), {1}, "duty penuh: selalu HIGH")
+
+    def test_live_panel_tracks_latest_duty(self):
+        win = Dashboard()
+        try:
+            win.update_pwm_wave(150)
+            xs, ys = win.pwm_curve.getData()
+            self.assertAlmostEqual(xs[2] - xs[1], 38 / 255)
+            self.assertIn("ilustrasi", win.pwm_chart.getPlotItem().titleLabel.text)
+            win.update_pwm_wave(0)
+            self.assertEqual(set(win.pwm_curve.getData()[1]), {0})
+        finally:
+            win.close()
 
 
 if __name__ == "__main__":
