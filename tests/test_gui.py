@@ -252,6 +252,17 @@ class DashboardTests(unittest.TestCase):
         self.win.on_frame(self.frame(192))
         self.check_abort("fase")
 
+    def test_firmware_stop_after_marker(self):
+        self.begin_replay()
+        w = self.win
+        w.on_frame(self.frame(0))  # IDLE sebelum fase 1 masih diperbolehkan
+        for _ in range(301):
+            w.on_frame(self.frame(64))
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        w.on_frame(self.frame(128 | 256))
+        w.on_frame(self.frame(0))
+        self.check_abort("Eksperimen dihentikan di firmware.")
+
     def test_sequence_gap_after_valid_rollover(self):
         self.begin_replay()
         w = self.win
@@ -394,6 +405,57 @@ class DashboardTests(unittest.TestCase):
         meta = json.loads(path.with_suffix(".json").read_text())
         self.assertEqual(meta["test_type"], "manual")
         self.assertEqual(meta["firmware"][:3], ["PDL", "1", "D2.0"])
+
+    def test_benchmark_warns_only_for_used_zero_gains(self):
+        self.connect(FakePort())
+        w = self.win
+        for mode, ki, kd, warn_i, warn_d in (
+            ("PI", 0, 0, True, False),
+            ("PD", 0, 0, False, True),
+            ("PID", 0, 0, True, True),
+            ("PID", 1, 0, False, True),
+            ("PID", 0, 0.01, True, False),
+            ("PID", 1, 0.01, False, False),
+            ("P", 0, 0, False, False),
+            ("OL", 0, 0, False, False),
+        ):
+            with self.subTest(mode=mode, ki=ki, kd=kd):
+                w.mode.setCurrentText(mode)
+                w.gains[1].setValue(ki)
+                w.gains[2].setValue(kd)
+                w.benchbtn.click()
+                self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+                self.assertEqual(self.port.controls()[-1], ["TEST", "BEGIN", "BENCH"])
+                note = w.note.text()
+                w.stop()
+                self.assertTrue(self.pump.until(lambda: not w.stop_pending, 2))
+                self.assertIn("ulangan 1/3", note)
+                self.assertEqual("Ki = 0" in note, warn_i, note)
+                self.assertEqual("Kd = 0" in note, warn_d, note)
+
+    def test_suite_warns_for_all_modes_and_preserves_target_warning(self):
+        self.connect(FakePort())
+        w = self.win
+        w.gains[1].setValue(0)
+        w.gains[2].setValue(0)
+        w.step.setValue(580)
+        with patch("dashboard.random.shuffle"):  # OL lebih dulu
+            w.suitebtn.click()
+        before_ack = w.note.text()
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertEqual(self.port.controls()[-1], ["TEST", "BEGIN", "BENCH"])
+        gains = [c for c in self.port.controls() if c[0] == "GAINS"]
+        self.assertEqual(gains, [["GAINS", "0.5000", "0.0000", "0.0000"]])
+        for note in (before_ack, w.note.text()):
+            self.assertIn("580 RPM", note)
+            self.assertIn("Ki = 0", note)
+            self.assertIn("PI/PID", note)
+            self.assertIn("Kd = 0", note)
+            self.assertIn("PD/PID", note)
+        self.assertIn("BENCH OL", w.note.text())
+        self.assertEqual(w.note.property("level"), "warn")
+        self.assertTrue(w.runbtn.isEnabled())
+        w.stop()
 
     def test_bench_target_above_cap_refused(self):
         self.connect(FakePort())

@@ -135,6 +135,7 @@ class Dashboard(QWidget):
         self.recorder = Recorder(ROOT / "runs", self.meta)
         self.disconnect_file_error = ""
         self.exp = None
+        self.experiment_warning = ""
         self.proposal = None
         self.last_frame = None
         self.last_rx = 0.0
@@ -739,15 +740,23 @@ class Dashboard(QWidget):
         base, step = int(self.base.value()), int(self.step.value())
         if step <= base:
             raise ValueError("RPM step harus lebih tinggi dari baseline.")
-        warning = ""
-        if kind == "BENCH" and (any(modes) if modes else mode):
+        warnings = []
+        selected = modes or [mode]
+        if kind == "BENCH" and any(selected):
             cap = bench_cap(limit)
             if step > cap:
                 raise ValueError(f"Target step {step} RPM melebihi perkiraan maksimum {cap:.0f} RPM "
                                  f"(batas duty {limit:g}% × 40 RPM/%). Turunkan target.")
             if step > 0.9 * cap:
-                warning = (f"Peringatan: target {step} RPM dekat batas {cap:.0f} RPM; "
-                           "kontroler mungkin jenuh.")
+                warnings.append(f"Target {step} RPM dekat batas {cap:.0f} RPM. Kontroler bisa jenuh.")
+            # Suite memakai gain yang sama, terlepas dari urutan acak mode.
+            for gain, name, action, modes_used in (
+                (self.gains[1], "Ki", "integral", (2, 4)),
+                (self.gains[2], "Kd", "derivatif", (3, 4)),
+            ):
+                affected = "/".join(MODES[m] for m in modes_used if m in selected)
+                if affected and gain.value() == 0:
+                    warnings.append(f"{name} = 0 pada {affected}. Aksi {action} nonaktif.")
         setup = [("CAL", "UMAX", round(limit * 10)),
                  ("DIR", 0 if kind == "BENCH" else self.direction.currentIndex()),
                  ("MODE", mode), ("TF", int(self.tf.value())), ("AW", int(self.aw.currentIndex() == 0))]
@@ -763,9 +772,10 @@ class Dashboard(QWidget):
             quantize=self.quant.isChecked,
         )
         self.set_running(True)
+        self.experiment_warning = "Peringatan: " + " ".join(warnings) if warnings else ""
+        if self.experiment_warning:
+            self.notify(self.experiment_warning, "warn")
         self.send_experiment(setup, self.exp.begin_trial)
-        if warning:
-            self.notify(warning, "warn")
         self.refresh_enabled()
 
     def send_experiment(self, commands, on_ok):
@@ -791,7 +801,10 @@ class Dashboard(QWidget):
         events, exp.out = exp.out, []
         for kind, *args in events:
             if kind == "note":
-                self.notify(args[0])
+                if self.experiment_warning:
+                    self.notify(f"{args[0]} · {self.experiment_warning}", "warn")
+                else:
+                    self.notify(args[0])
             elif kind == "repetition":
                 name, mode, step, results, t, y = args
                 self.compare.plot(t, y, pen=pg.intColor(mode, 5), name=name)

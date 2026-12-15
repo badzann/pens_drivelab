@@ -123,6 +123,9 @@ class Experiment:
                     self.begin_trial()
             return
         phase = (row[12] >> 6) & 3
+        # IDLE masih wajar sebelum fase pertama, tetapi bukan setelah uji berjalan.
+        if phase == 0 and (self.phase != 1 or self.origin is not None):
+            raise ValueError("Eksperimen dihentikan di firmware.")
         if self.origin is None:
             if self.wait_since is None:
                 self.wait_since = elapsed
@@ -133,8 +136,6 @@ class Experiment:
         elif phase != self.phase:
             raise ValueError(f"Eksperimen terputus di fase {self.phase} (diterima fase {phase}).")
         if not phase:
-            if self.phase != 1:
-                raise ValueError("Eksperimen dihentikan di firmware.")
             return
         if self.rows:
             # Sama dengan analysis.columns, tetapi deteksi saat motor masih berjalan.
