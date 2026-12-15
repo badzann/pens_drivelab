@@ -7,6 +7,8 @@ dikumpulkan di self.out sebagai event dan dikuras GUI setelah tiap advance().
 
 import csv
 import json
+import os
+import tempfile
 import time
 from datetime import datetime
 
@@ -35,35 +37,67 @@ class Recorder:
         self.file = None
         self.writer = None
         self.path = None
+        self._pending_json = None
 
     @property
     def active(self):
         return self.file is not None
 
     def open(self, kind, protocol=None):
-        self.close()
+        if self._pending_json is not None:
+            raise RuntimeError("Rekaman sebelumnya belum selesai.")
         self.folder.mkdir(exist_ok=True, parents=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        self.path = self.folder / f"{stamp}_{kind}.csv"
+        path = self.folder / f"{stamp}_{kind}.csv"
+        if path.exists() or path.with_suffix(".metrics.json").exists():
+            raise FileExistsError(f"Rekaman sudah ada: {path.name}")
         meta = dict(self.meta(), started_at=stamp, test_type=kind, protocol=protocol or {})
-        self.path.with_suffix(".json").write_text(json.dumps(meta, indent=2))
-        self.file = self.path.open("x", newline="")
+        metadata = path.with_suffix(".json")
+        with metadata.open("x", encoding="utf-8") as out:
+            json.dump(meta, out, indent=2)
+        self.path = path
+        self._pending_json = metadata
         try:
+            self.file = path.open("x", newline="")
             self.writer = csv.writer(self.file)
             self.writer.writerow(COLUMNS + ["session"])
-        except Exception:
-            self.close()
+        except Exception as exc:
+            self.close("abort", str(exc))
             raise
 
     def write(self, row, session):
         if self.file:
             self.writer.writerow([*row, session])
 
-    def close(self):
+    def close_csv(self):
         # close() bisa gagal saat flush. Jangan pakai ulang writer yang sudah gagal.
         file, self.file, self.writer = self.file, None, None
         if file is not None:
             file.close()
+
+    def close(self, reason="manual_stop", message=""):
+        # Hanya finalisasi JSON yang dibuat oleh open() ini, sekali per rekaman.
+        path, self._pending_json = self._pending_json, None
+        self.close_csv()
+        if path is None:
+            return ""
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            meta["end"] = dict(reason=reason, message=message,
+                               ended_at=datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+            # Ganti JSON hanya setelah seluruh isi berhasil ditulis dan ditutup.
+            tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                              suffix=".tmp", delete=False)
+            try:
+                with tmp:
+                    json.dump(meta, tmp, indent=2)
+                os.replace(tmp.name, path)
+            finally:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
+        except (OSError, ValueError) as exc:
+            return f"Gagal memperbarui JSON {path.name}: {exc}"
+        return ""
 
 
 class Experiment:
@@ -166,9 +200,13 @@ class Experiment:
         else:
             self.phase, self.origin = 0, None
             self.send([("TEST", "END")], self._end_acked)
-            self.recorder.close()
+            # Hentikan CSV di batas sampel lama. Alasan akhir menunggu ACK / kegagalan.
+            self.recorder.close_csv()
 
     def _end_acked(self):
+        error = self.recorder.close("completed")
+        if error:
+            self.emit("record_error", error)
         self.runs.append(self.rows)
         if self.kind == "BENCH":
             self.bench_repetition()

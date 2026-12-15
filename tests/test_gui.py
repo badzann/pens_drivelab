@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from unittest.mock import Mock, patch
 from pathlib import Path
 
@@ -191,6 +192,104 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(w.table.rowCount(), 0)
         self.assertFalse(list(w.output.glob("*.metrics.json")))
         self.assertEqual(self.port.controls()[-2:], [["TEST", "END"], ["ABORT"]])
+        self.check_end("abort", w.note.text())
+
+    def check_end(self, reason, message=""):
+        path = self.win.path.with_suffix(".json")
+        meta = json.loads(path.read_text())
+        self.assertIn("end", meta)
+        end = meta["end"]
+        self.assertEqual(set(end), {"reason", "message", "ended_at"})
+        self.assertEqual(end["reason"], reason)
+        self.assertEqual(end["message"], message)
+        datetime.strptime(end["ended_at"], "%Y%m%d-%H%M%S-%f")
+        self.assertGreaterEqual(end["ended_at"], meta["started_at"])
+        self.assertFalse(self.win.recorder.active)
+
+    def test_completed_only_after_end_ack(self):
+        from bench_table import RUNS, rows
+        self.begin_replay()
+        w = self.win
+        path = w.path.with_suffix(".json")
+        original = json.loads(path.read_text())
+        self.assertNotIn("end", original)
+        for row in rows(RUNS[0]):
+            w.recorder.write(row, 0)
+            w.exp.advance(row, row[1])
+            if w.exp.phase and w.pending:
+                self.assertTrue(self.pump.until(lambda: not w.pending, 1))
+        # Callback ACK END belum diproses oleh Qt.
+        self.assertFalse(w.recorder.active)
+        self.assertEqual(json.loads(path.read_text()), original)
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.check_end("completed")
+        updated = json.loads(path.read_text())
+        updated.pop("end")
+        self.assertEqual(updated, original)
+        self.assertNotIn("end", json.loads(w.path.with_suffix(".metrics.json").read_text()))
+
+    def test_disconnect_metadata_survives_link_down(self):
+        self.begin_replay()
+        w = self.win
+        row = self.frame(0)
+        row.epoch += 1
+        w.on_frame(row)
+        self.assertTrue(self.pump.until(lambda: self.port.closed and w.last_frame is None, 2))
+        self.check_end("disconnected", "MCU memulai sesi baru (reset). Hubungkan kembali.")
+
+    def test_app_closed_metadata(self):
+        self.begin_replay()
+        self.win.close()
+        self.assertTrue(self.port.closed)
+        self.check_end("app_closed")
+
+    def check_json_failure(self, verb):
+        self.begin_replay()
+        w = self.win
+        original = w.path.with_suffix(".json").read_bytes()
+
+        def fail_replace(*args):
+            self.assertFalse(w.recorder.active)
+            raise OSError("JSON gagal")
+
+        with patch("os.replace", side_effect=fail_replace) as replace:
+            if verb == "STOP":
+                w.stop()
+                self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+                idle = self.frame(0)
+                idle.received_at = w.stop_acked_at + 0.02
+                w.on_frame(idle)
+            elif verb == "ABORT":
+                w.abort_job("uji abort")
+                self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+            else:
+                w.disconnect("uji putus")
+                self.assertTrue(self.pump.until(lambda: self.port.closed and w.last_frame is None, 2))
+        self.assertEqual(self.port.verbs[-1], verb)
+        self.assertFalse(w.recorder.active)
+        replace.assert_called_once()
+        self.assertIn("JSON gagal", w.note.text())
+        self.assertEqual(w.path.with_suffix(".json").read_bytes(), original)
+        self.assertEqual(len(list(w.output.iterdir())), 2)
+
+    def test_json_failure_stop(self):
+        self.check_json_failure("STOP")
+
+    def test_json_failure_abort(self):
+        self.check_json_failure("ABORT")
+
+    def test_json_failure_disconnect(self):
+        self.check_json_failure("BYE")
+
+    def test_existing_metadata_never_overwritten(self):
+        self.connect(FakePort())
+        old = self.win.output / "20261211-000000-000000_manual.json"
+        old.write_text('{"source":"hardware"}')
+        with patch("experiment.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 11)
+            with self.assertRaises(FileExistsError):
+                self.win.toggle_record()
+        self.assertEqual(old.read_text(), '{"source":"hardware"}')
 
     def test_cancelled_setup_callback_cannot_restart(self):
         self.connect(FakePort())
@@ -262,6 +361,7 @@ class DashboardTests(unittest.TestCase):
         w.on_frame(self.frame(128 | 256))
         w.on_frame(self.frame(0))
         self.check_abort("Eksperimen dihentikan di firmware.")
+        self.check_end("abort", "Eksperimen dihentikan di firmware.")
 
     def test_sequence_gap_after_valid_rollover(self):
         self.begin_replay()
@@ -379,6 +479,7 @@ class DashboardTests(unittest.TestCase):
         with w.path.open(newline="") as f:
             recorded = list(csv.DictReader(f))
         self.assertEqual([r["st"] for r in recorded[-2:]], ["1", "0"])
+        self.check_end("user_stop")
 
     def test_two_stops_leave_manual_recording_open(self):
         self.connect(FakePort())
@@ -405,6 +506,7 @@ class DashboardTests(unittest.TestCase):
         meta = json.loads(path.with_suffix(".json").read_text())
         self.assertEqual(meta["test_type"], "manual")
         self.assertEqual(meta["firmware"][:3], ["PDL", "1", "D2.0"])
+        self.check_end("manual_stop")
 
     def test_benchmark_warns_only_for_used_zero_gains(self):
         self.connect(FakePort())

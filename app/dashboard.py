@@ -536,7 +536,7 @@ class Dashboard(QWidget):
         self.stop_pending = False
         self.close_on_idle = False
         self.worker.close(reason)
-        self.disconnect_file_error = self.close_recording()
+        self.disconnect_file_error = self.close_recording("disconnected", reason or "Koneksi ditutup.")
         self.refresh_enabled()
 
     def on_link_down(self, reason):
@@ -549,7 +549,8 @@ class Dashboard(QWidget):
         self.start_pending = False
         self.stop_pending = False
         self.close_on_idle = False
-        file_error = self.disconnect_file_error or self.close_recording()
+        file_error = self.disconnect_file_error or self.close_recording(
+            "disconnected", reason or "Koneksi ditutup.")
         self.disconnect_file_error = ""
         if file_error:
             reason = f"{reason or 'Koneksi ditutup.'} {file_error}"
@@ -658,7 +659,8 @@ class Dashboard(QWidget):
         self.proposal = None
         if self.link:
             self.request_stop("ABORT")
-        self.notify(self.close_recording(message), "error")
+        error = self.close_recording("abort", message)
+        self.notify(f"{message} {error}".strip(), "error")
         self.refresh_enabled()
 
     def clear_fault(self):
@@ -692,19 +694,18 @@ class Dashboard(QWidget):
             session=self.clock.session,
         )
 
-    def close_recording(self, message=""):
+    def close_recording(self, reason, message=""):
         self.close_on_idle = False
         try:
-            self.recorder.close()
+            return self.recorder.close(reason, message)
         except (OSError, csv.Error, ValueError) as exc:
-            return f"{message} Gagal menutup CSV: {exc}".strip()
-        return message
+            return f"Gagal menutup CSV: {exc}"
 
     def toggle_record(self):
         if self.exp:
             raise ValueError("Eksperimen merekam otomatis.")
         if self.recorder.active:
-            error = self.close_recording()
+            error = self.close_recording("manual_stop")
             self.notify(error or f"Rekaman disimpan: runs/{self.recorder.path.name}",
                         "error" if error else "ok")
         else:
@@ -813,6 +814,9 @@ class Dashboard(QWidget):
                 self.add_row(*args)
             elif kind == "text":
                 self.result.appendPlainText(args[0])
+            elif kind == "record_error":
+                self.result.appendPlainText(args[0])
+                self.notify(args[0], "error")
             elif kind == "prediction":
                 self.compare.plot(*args, pen=pg.mkPen(style.WARN, style=Qt.DashLine), name="Prediksi SIMC")
             elif kind == "proposal":
@@ -910,12 +914,13 @@ class Dashboard(QWidget):
             if self.exp:
                 self.abort_job(message)
             else:
-                self.notify(self.close_recording(message), "error")
+                error = self.close_recording("abort", message)
+                self.notify(f"{message} {error}".strip(), "error")
                 self.refresh_enabled()
             return
         # stop_pending lepas hanya setelah ACK dan F baru. Abaikan IDLE lama di fq.
         if self.close_on_idle and not self.stop_pending and r.st == 0 and r.u10 == 0:
-            error = self.close_recording()
+            error = self.close_recording("user_stop")
             if error:
                 self.notify(error, "error")
             self.refresh_enabled()
@@ -959,7 +964,7 @@ class Dashboard(QWidget):
         if self.link:
             self.worker.close("")
         try:
-            error = self.close_recording()
+            error = self.close_recording("app_closed")
             if error:
                 print(error, file=sys.stderr)
         finally:
