@@ -17,7 +17,7 @@ STATUS = "S,1,100,0,0,2,0,1,0.5000,1.0000,0.0000,60,1000,1,3500,4000,800,82,0,0,
 
 
 class FakePort:
-    def __init__(self, delay=None, silent=(), ident=IDENT):
+    def __init__(self, delay=None, silent=(), ident=IDENT, stale_frames=0):
         self.delay = dict(delay or {})
         self.silent = set(silent)
         self.verbs = []  # urutan perintah C yang diterima, termasuk retry
@@ -27,7 +27,13 @@ class FakePort:
         self._cv = threading.Condition()
         self._seq = 0
         self._last_f = 0.0
+        # stale_frames: frame F sesi lama yang masih tersisa saat port dibuka, lalu Due
+        # reset (I + E,BOOT) dan seq mulai lagi dari 1. Meniru pembukaan Programming Port.
+        for n in range(stale_frames):
+            self._push(f"F,{40000 + n},{900000000 + n * 20000},0,2,0,0,0,0,0,0,24000,0,8")
         self._push(ident)
+        if stale_frames:
+            self._push("E,0,BOOT,2")
 
     def _push(self, payload):
         with self._cv:

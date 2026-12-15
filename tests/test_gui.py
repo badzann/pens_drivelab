@@ -108,6 +108,14 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(self.win.gains[1].isEnabled())
         self.assertFalse(self.win.gains[2].isEnabled())
 
+    def test_stale_frames_from_before_reset_are_dropped_on_connect(self):
+        # Regresi: versi lama mengosongkan antrean F saat terhubung. Tanpa itu, frame sesi
+        # sebelum reset membuat GUI salah melapor "MCU memulai sesi baru" dan memutus link.
+        self.connect(FakePort(stale_frames=20))
+        self.pump.until(lambda: False, 0.5)
+        self.assertIsNotNone(self.win.link, self.win.note.text())
+        self.assertNotIn("sesi baru", self.win.note.text())
+
     def test_clear_signal_buttons(self):
         self.connect(FakePort())
         self.pump.until(lambda: len(self.win.trace) > 5, 2)

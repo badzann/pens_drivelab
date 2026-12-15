@@ -481,6 +481,10 @@ class Dashboard(QWidget):
         self.direction.setCurrentIndex(int(status["dr"]))
         self.tf.setValue(float(status["tf_ms"]))
         self.aw.setCurrentIndex(0 if int(status["aw"]) else 1)
+        # Buang frame yang masuk selama connect: membuka port me-reset Due, jadi antrean bisa
+        # berisi F dari sesi sebelum reset (perilaku versi lama, bd525c3).
+        while not self.link.fq.empty():
+            self.link.fq.get_nowait()
         self.clock = Timeline()
         self.trace.clear()
         self.last_frame = None
