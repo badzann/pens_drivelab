@@ -1,0 +1,42 @@
+{
+  "source": "hardware",
+  "started_at": "20261211-152000-867611",
+  "test_type": "manual",
+  "firmware": [
+    "PDL",
+    "1",
+    "D2.0",
+    "1",
+    "230415",
+    "800",
+    "3500",
+    "4000",
+    "20"
+  ],
+  "status": {
+    "seq": "20",
+    "uptime_ms": "18131",
+    "st": "0",
+    "fault": "0",
+    "md": "0",
+    "dr": "0",
+    "auth": "1",
+    "kp": "0.5000",
+    "ki": "0.0000",
+    "kd": "0.0000",
+    "tf_ms": "60",
+    "spr": "1000",
+    "aw": "1",
+    "sp_max": "3500",
+    "rpm_ref": "4000",
+    "cpr": "800",
+    "tmax_us": "3946",
+    "ovr": "0",
+    "drop": "0",
+    "rxerr": "0",
+    "boot_id": "1"
+  },
+  "calibration": {},
+  "protocol": {},
+  "session": 0
+}

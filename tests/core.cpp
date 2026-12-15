@@ -1,0 +1,52 @@
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include <vector>
+#include "../firmware/DriveLab/drivelab_core.h"
+using namespace dl;
+static Ack call(Core& c,std::initializer_list<const char*> parts){
+  std::vector<char*> args;
+  for (auto s:parts) args.push_back(const_cast<char*>(s));
+  return c.onCommand(0,args[0],args.data()+1,args.size()-1);
+}
+static void step(Core& c,unsigned now,int rpm){c.onHeartbeat(now);c.tick(now,rpm);}
+int main(){
+  for (int mode=0;mode<5;++mode) {
+    Core c; assert(!call(c,{"HELLO","1"}).code);
+    assert(!call(c,{"MODE",std::to_string(mode).c_str()}).code);
+    assert(!call(c,{"GAINS","0.6","1","0.01"}).code);
+    assert(!call(c,{"SP","1000"}).code);
+    if(!mode)assert(!call(c,{"PWM","150"}).code);
+    assert(!call(c,{"START"}).code);
+    for(int t=20;t<=1800;t+=20)step(c,t,0);
+    assert(c.u10>0 && c.u10<=150);
+    assert(!call(c,{"DIR","1"}).code);
+    step(c,1820,4000); assert(c.st==ST_REVERSING && c.dir==0);
+    for(int t=1840;t<2500;t+=20)step(c,t,0);
+    assert(c.st==ST_RUNNING && c.dir==1);
+    assert(!call(c,{"STOP"}).code);
+    for(int t=2500;t<2800;t+=20)step(c,t,0);
+    assert(c.st==ST_IDLE && !c.u10);
+  }
+  Core c; call(c,{"HELLO","1"});call(c,{"PWM","150"});call(c,{"START"});
+  c.tick(1100,0);assert(c.st==ST_FAULT && c.fault==FLT_COMM && !c.remote);
+  call(c,{"HELLO","1"});assert(!call(c,{"CLEAR"}).code);
+  call(c,{"START"});for(int t=0;t<250;t+=20)step(c,t,-1000);
+  assert(c.fault==FLT_SIGN);
+  for(int fault=3; fault<=9; ++fault){
+    Core m;call(m,{"HELLO","1"});call(m,{"CAL","UMAX","500"});call(m,{"CAL","ILIM","1000"});
+    call(m,{"PWM","400"});call(m,{"START"});
+    if(fault==FLT_REV) call(m,{"DIR","1"});
+    for(unsigned t=20;t<6500 && m.st!=ST_FAULT;t+=20){
+      m.onHeartbeat(t);
+      int rpm=fault==FLT_STALL?0:(fault==FLT_SIGN?-1000:1000);
+      m.tick(t,rpm,fault==FLT_LOW?15:(fault==FLT_HIGH?30:24),fault==FLT_CURRENT?1500:0,fault==FLT_LATE);
+    }
+    assert(m.fault==fault);
+    assert(call(m,{"START"}).code==ACK_FAULT_ACTIVE);
+    for(unsigned t=6500;t<7000;t+=20)m.tick(t,0,24,0,false);
+    assert(!m.u10);assert(!call(m,{"CLEAR"}).code && m.st==ST_IDLE);
+  }
+  puts("PASS STALL, OVERCURRENT, UNDERVOLT, OVERVOLT, ENC_SIGN, REV_TIMEOUT, OVERRUN and clear");
+  puts("PASS 5 modes, limit, reverse, stop, watchdog, sign");
+}
