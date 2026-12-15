@@ -51,6 +51,7 @@ from protocol import Fast
 from serial_worker import SerialWorker
 
 ROOT = Path(__file__).resolve().parent.parent
+TESTED_UMAX = 150  # CAL UMAX dalam permil (15%)
 sys.path.insert(0, str(ROOT / "tools"))
 from drivelab_probe import STATES, open_port  # noqa: E402
 from timeline import Timeline  # noqa: E402
@@ -201,7 +202,7 @@ class Dashboard(QWidget):
         self.group(box, "Gerak", [("Mode", self.mode), ("Arah", self.direction),
                                   ("Setpoint (RPM)", self.sp), ("PWM manual (%)", self.pwm)])
 
-        self.limit = number(0, 100, 15, 1,
+        self.limit = number(0, 100, TESTED_UMAX / 10, 1,
                             "Duty maksimum untuk semua mode. Batas teruji 15%; naikkan hanya dengan data arus motor.")
         self.group(box, "Batas", [("Batas duty (%)", self.limit)])
 
@@ -497,8 +498,12 @@ class Dashboard(QWidget):
         calfile = ROOT / "calibration.json"
         try:
             calibration = json.loads(calfile.read_text()) if calfile.exists() else {}
-        except ValueError as exc:
+            self.skipped_umax = float(calibration.get("UMAX", 0)) > TESTED_UMAX
+        except (TypeError, ValueError) as exc:
             raise ValueError(f"calibration.json tidak valid: {exc}")
+        if self.skipped_umax:
+            # Saat koneksi awal belum ada telemetri IDLE untuk konfirmasi.
+            del calibration["UMAX"]
         self.connecting = True
         self.set_busy(self.connbtn, True)
         self.notify("Menghubungkan… Due reset saat port dibuka, tunggu beberapa detik.")
@@ -508,6 +513,7 @@ class Dashboard(QWidget):
         self.connecting = False
         self.set_busy(self.connbtn, False)
         self.link = self.worker.link
+        self.confirmed_umax = TESTED_UMAX
         self.calibration = info["calibration"]
         status = info["status"]
         for field, key in zip(self.gains, ("kp", "ki", "kd")):
@@ -526,7 +532,11 @@ class Dashboard(QWidget):
         self.last_state = None
         self.last_rx = time.monotonic()
         self.refresh_enabled()
-        self.notify("Terhubung. Siap menerima telemetri.", "ok")
+        if self.skipped_umax:
+            self.notify("Terhubung. UMAX di atas 15% dari calibration.json dilewati. "
+                        "Atur Batas duty lewat panel saat IDLE.", "warn")
+        else:
+            self.notify("Terhubung. Siap menerima telemetri.", "ok")
 
     def disconnect(self, reason=""):
         self.exp = None
@@ -576,6 +586,27 @@ class Dashboard(QWidget):
         if self.exp:
             raise ValueError("Eksperimen sedang berjalan.")
 
+    def confirm_limit(self, umax):
+        if umax <= self.confirmed_umax:
+            return True
+        link = self.link
+        epoch = link.epoch
+        answer = QMessageBox.question(
+            self, "Konfirmasi batas duty",
+            f"Batas duty {umax / 10:g}% melebihi batas teruji 15%.\n"
+            "Arus motor belum diukur. Motor bisa melampaui ambang OVERSPEED "
+            "(bawaan 4025 RPM).\n\nLanjutkan?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        # Qt tetap memproses telemetri dan putus koneksi selama dialog terbuka.
+        if self.link is not link or link.epoch != epoch or not link.alive:
+            return False
+        if answer != QMessageBox.Yes:
+            self.notify("Dibatalkan. Batas duty dan perintah tidak dikirim.", "warn")
+            return False
+        self.idle()
+        self.confirmed_umax = umax
+        return True
+
     def control_commands(self):
         if self.exp:
             raise ValueError("Parameter terkunci selama eksperimen.")
@@ -583,7 +614,10 @@ class Dashboard(QWidget):
         mode = self.mode.currentIndex()
         if not mode and self.pwm.value() > self.limit.value():
             raise ValueError("PWM melebihi batas duty.")
-        cmds = [("CAL", "UMAX", round(self.limit.value() * 10))] if idle else []
+        umax = round(self.limit.value() * 10)
+        if idle and not self.confirm_limit(umax):
+            return None
+        cmds = [("CAL", "UMAX", umax)] if idle else []
         cmds += [("GAINS", *[f"{g.value():.4f}" for g in self.gains]),
                  ("TF", int(self.tf.value())), ("AW", int(self.aw.currentIndex() == 0)),
                  ("SP", int(self.sp.value())), ("MODE", mode), ("DIR", self.direction.currentIndex())]
@@ -593,7 +627,10 @@ class Dashboard(QWidget):
 
     def apply(self):
         self.require_link()
-        self.send("apply", self.control_commands(), self.applybtn,
+        cmds = self.control_commands()
+        if cmds is None:
+            return
+        self.send("apply", cmds, self.applybtn,
                   lambda: self.notify("Parameter diterima firmware.", "ok"))
 
     def toggle_run(self):
@@ -606,7 +643,10 @@ class Dashboard(QWidget):
     def start(self):
         self.require_link()
         self.idle()
-        cmds = self.control_commands() + [("START",)]
+        cmds = self.control_commands()
+        if cmds is None:
+            return
+        cmds.append(("START",))
         self.start_pending = True
         self.set_running(True)
         self.refresh_enabled()
@@ -758,7 +798,10 @@ class Dashboard(QWidget):
                 affected = "/".join(MODES[m] for m in modes_used if m in selected)
                 if affected and gain.value() == 0:
                     warnings.append(f"{name} = 0 pada {affected}. Aksi {action} nonaktif.")
-        setup = [("CAL", "UMAX", round(limit * 10)),
+        umax = round(limit * 10)
+        if not self.confirm_limit(umax):
+            return
+        setup = [("CAL", "UMAX", umax),
                  ("DIR", 0 if kind == "BENCH" else self.direction.currentIndex()),
                  ("MODE", mode), ("TF", int(self.tf.value())), ("AW", int(self.aw.currentIndex() == 0))]
         if kind == "BENCH":

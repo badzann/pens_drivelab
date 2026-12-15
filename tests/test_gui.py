@@ -14,7 +14,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dashboard import Dashboard, QApplication, single_instance  # noqa: E402
+from dashboard import Dashboard, QApplication, QMessageBox, single_instance  # noqa: E402
 from fake_port import FakePort  # noqa: E402
 from drivelab_probe import Sample  # noqa: E402
 from test_worker import Pump, app  # noqa: E402,F401
@@ -629,6 +629,135 @@ class DashboardTests(unittest.TestCase):
             reopened = single_instance()
             self.assertIsNotNone(reopened)
             reopened.unlock()
+
+    def check_limit_declined(self, button, limit):
+        w = self.win
+        w.limit.setValue(limit)
+        before = self.port.controls()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as ask:
+            button.click()
+            self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertEqual(self.port.controls(), before)
+        ask.assert_called_once()
+        self.assertEqual(ask.call_args.args[-1], QMessageBox.No)
+        self.assertIn(f"{limit:g}%", ask.call_args.args[2])
+        self.assertEqual(w.note.property("level"), "warn")
+        self.assertFalse(w.start_pending)
+        self.assertEqual(w.runbtn.text(), "START")
+        self.assertIsNone(w.exp)
+        self.assertFalse(w.recorder.active)
+        self.assertFalse(list(w.output.iterdir()))
+
+    def test_limit_no_cancels_entire_start(self):
+        self.connect(FakePort())
+        self.check_limit_declined(self.win.runbtn, 25)
+
+    def test_limit_no_cancels_apply_at_first_increment(self):
+        self.connect(FakePort())
+        self.check_limit_declined(self.win.applybtn, 15.1)
+
+    def test_limit_yes_start_order_and_repeat(self):
+        self.connect(FakePort())
+        w = self.win
+        w.limit.setValue(25)
+        expected = ["CAL", "GAINS", "TF", "AW", "SP", "MODE", "DIR", "START"]
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as ask:
+            for _ in range(2):
+                before = len(self.port.verbs)
+                w.runbtn.click()
+                self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+                self.assertEqual(self.port.verbs[before:], expected)
+                self.assertEqual(self.port.controls()[before], ["CAL", "UMAX", "250"])
+                ask.assert_called_once()
+                w.runbtn.click()
+                self.assertTrue(self.pump.until(lambda: w.runbtn.text() == "START", 2))
+                self.assertEqual(self.port.verbs[-1], "STOP")
+            w.limit.setValue(20)
+            w.applybtn.click()
+            self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+            ask.assert_called_once()
+        self.check_limit_declined(w.applybtn, 25.1)
+        self.check_limit_declined(w.applybtn, 25.1)
+
+    def test_limit_reconnect_requires_new_confirmation(self):
+        self.connect(FakePort())
+        w = self.win
+        w.limit.setValue(25)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            w.applybtn.click()
+            self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertIn(["CAL", "UMAX", "250"], self.port.controls())
+        w.disconnect()
+        self.assertTrue(self.pump.until(lambda: self.port.closed and w.last_frame is None, 2))
+        self.connect(FakePort())
+        self.check_limit_declined(w.runbtn, 25)
+
+    def test_limit_default_and_running_apply_do_not_ask(self):
+        self.connect(FakePort())
+        w = self.win
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as ask:
+            w.runbtn.click()
+            self.assertTrue(self.pump.until(lambda: "START" in self.port.verbs, 2))
+            self.assertIn(["CAL", "UMAX", "150"], self.port.controls())
+            self.port.state = 1
+            self.assertTrue(self.pump.until(lambda: w.last_frame.st == 1 and not w.start_pending, 2))
+            w.limit.setValue(25)
+            w.applybtn.click()
+            self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+            self.assertEqual(self.port.verbs.count("CAL"), 1)
+            self.assertEqual(self.port.verbs[-1], "DIR")
+            w.runbtn.click()
+            self.assertTrue(self.pump.until(lambda: "STOP" in self.port.verbs, 2))
+            ask.assert_not_called()
+
+    def test_limit_no_cancels_benchmark(self):
+        self.connect(FakePort())
+        self.check_limit_declined(self.win.benchbtn, 100)
+
+    def test_limit_no_cancels_suite(self):
+        self.connect(FakePort())
+        self.check_limit_declined(self.win.suitebtn, 100)
+
+    def test_limit_no_cancels_id(self):
+        self.connect(FakePort())
+        self.check_limit_declined(self.win.idbtn, 100)
+
+    def test_limit_disconnect_during_question_cannot_start(self):
+        self.connect(FakePort())
+        w = self.win
+        w.limit.setValue(25)
+
+        def lost_link(*args):
+            w.disconnect()
+            return QMessageBox.Yes
+
+        with patch.object(QMessageBox, "question", side_effect=lost_link):
+            w.runbtn.click()
+        self.assertFalse(w.start_pending)
+        self.assertFalse(w.pending)
+        self.assertNotIn("START", self.port.verbs)
+
+    def test_limit_calibration_skips_high_umax_only(self):
+        w = self.win
+        with patch("dashboard.ROOT", w.output), patch.object(QMessageBox, "question") as ask:
+            (w.output / "calibration.json").write_text('{"UMAX":"250","CPR":800}')
+            self.connect(FakePort())
+            ask.assert_not_called()
+        self.assertEqual([c for c in self.port.controls() if c[0] == "CAL"], [["CAL", "CPR", "800"]])
+        self.assertEqual(w.calibration, {"CPR": 800})
+        self.assertEqual(w.note.property("level"), "warn")
+        self.assertIn("UMAX", w.note.text())
+        self.assertIn("IDLE", w.note.text())
+
+    def test_limit_calibration_keeps_tested_umax(self):
+        w = self.win
+        with patch("dashboard.ROOT", w.output), patch.object(QMessageBox, "question") as ask:
+            (w.output / "calibration.json").write_text('{"UMAX":150}')
+            self.connect(FakePort())
+            ask.assert_not_called()
+        self.assertIn(["CAL", "UMAX", "150"], self.port.controls())
+        self.assertEqual(w.calibration, {"UMAX": 150})
+        self.assertNotEqual(w.note.property("level"), "warn")
 
 
 if __name__ == "__main__":

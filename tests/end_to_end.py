@@ -2,10 +2,11 @@
 
 import os, sys, tempfile, time
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from dashboard import QApplication, Dashboard, open_port
+from dashboard import QApplication, Dashboard, QMessageBox, open_port
 
 
 def main(binary, kind):
@@ -26,7 +27,9 @@ def main(binary, kind):
         wait(lambda: win.last_frame is not None, 6)
         win.limit.setValue(70)
         win.toggle_record()
-        win.start()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as ask:
+            win.start()
+            ask.assert_called_once()
         wait(lambda: win.last_frame.pv10 > 5000, 3)
         win.stop()
         wait(lambda: win.last_frame.st == 0 and abs(win.last_frame.rpm10) < 300, 4)
@@ -44,7 +47,9 @@ def main(binary, kind):
         win.ub.setValue(10)
         win.us.setValue(20)
         win.preset.setCurrentIndex(2)
-        win.experiment(kind)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as ask:
+            win.experiment(kind)
+            ask.assert_not_called()
         wait(lambda: win.job is None, 100)
         assert len(list(win.output.glob("*.csv"))) == 4, (
             win.note.text(),
@@ -52,9 +57,6 @@ def main(binary, kind):
         )
         if kind == "ID":
             assert win.proposal is not None, win.note.text()
-            from unittest.mock import patch
-            from dashboard import QMessageBox
-
             gains, mode = win.proposal
             with patch.object(QMessageBox, "question", return_value=QMessageBox.No):
                 win.accept()
