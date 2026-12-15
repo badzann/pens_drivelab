@@ -15,8 +15,7 @@ from queue import Empty
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QDir, QLockFile, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QDir, QLockFile, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -56,6 +55,8 @@ from timeline import Timeline  # noqa: E402
 FAULTS = ["—", "COMM", "OVERSPEED", "STALL", "OVERCURRENT", "UNDERVOLT", "OVERVOLT",
           "ENC_SIGN", "REV_TIMEOUT", "OVERRUN"]
 OL_NA = "Tidak berlaku untuk OL: OL dikendalikan duty, bukan target RPM."
+DUTY_TIP = ("Duty = persen waktu sinyal PWM di pin D3 bernilai 1. Sinyal PWM sendiri 0/1 (kHz); "
+            "yang ditampilkan adalah duty per tick 20 ms dari kontroler.")
 TABLE = [
     ("Mode", None, "Mode kontrol dan nomor ulangan."),
     ("Rise (s)", "rise_s", "Waktu naik dari 10% ke 90% perubahan respons."),
@@ -145,18 +146,6 @@ class Dashboard(QWidget):
         self.state = label("—", "sub")
         top.addWidget(self.state)
         top.addStretch()
-        self.port = QComboBox()
-        self.port.setEditable(True)
-        self.port.setMinimumWidth(110)
-        self.port.addItems(list(dict.fromkeys([p.device for p in comports()] + ["COM10"])))
-        self.port.setCurrentText("COM10")
-        self.port.setToolTip("Port Programming Arduino Due (115200 baud).")
-        top.addWidget(self.port)
-        self.connbtn = self.button(top, "Hubungkan", self.connect_port)
-        self.runbtn = self.button(top, "START", self.toggle_run, flash=False)
-        self.runbtn.setObjectName("run")
-        self.runbtn.setProperty("running", False)
-        self.runbtn.setToolTip("START mengirim parameter lalu menyalakan motor. STOP selalu aktif.")
         self.set_badge("OFFLINE", None)
         return top
 
@@ -167,7 +156,8 @@ class Dashboard(QWidget):
         box.setSpacing(6)
         self.rpm = label("—", "rpm")
         box.addWidget(self.rpm)
-        self.power = label("PWM — · V — · I —", "sub")
+        self.power = label("Duty — · V — · I —", "sub")
+        self.power.setToolTip(DUTY_TIP)
         box.addWidget(self.power)
 
         self.mode = combo(MODES, "OL: duty manual. P/PI/PD/PID: loop tertutup ke setpoint RPM.")
@@ -203,6 +193,20 @@ class Dashboard(QWidget):
         outer.setContentsMargins(0, 0, 0, 4)
         outer.setSpacing(6)
         outer.addWidget(scroll, 1)
+        connection = QHBoxLayout()
+        outer.addLayout(connection)
+        self.port = QComboBox()
+        self.port.setEditable(True)
+        self.port.addItems(list(dict.fromkeys([p.device for p in comports()] + ["COM10"])))
+        self.port.setCurrentText("COM10")
+        self.port.setToolTip("Port Programming Arduino Due (115200 baud).")
+        connection.addWidget(self.port, 1)
+        self.connbtn = self.button(connection, "Hubungkan", self.connect_port)
+        self.connbtn.setMinimumWidth(110)
+        self.runbtn = self.button(outer, "START", self.toggle_run)
+        self.runbtn.setObjectName("run")
+        self.runbtn.setProperty("running", False)
+        self.runbtn.setToolTip("START mengirim parameter lalu menyalakan motor. STOP selalu aktif.")
         self.applybtn = self.button(outer, "Terapkan kontrol", self.apply)
         self.applybtn.setToolTip("Kirim mode, arah, setpoint, gain, dan batas ke firmware.")
         row = QHBoxLayout()
@@ -240,8 +244,10 @@ class Dashboard(QWidget):
         graphs = QVBoxLayout(live)
         self.lines = []
         for title, signals in [("Kecepatan (RPM)", [("PV", style.ACCENT), ("Setpoint", style.WARN)]),
-                               ("Duty (%)", [("PWM", "#8eb3f8")])]:
+                               ("Duty (%)", [("Duty", "#8eb3f8")])]:
             chart = self.chart(title)
+            if title.startswith("Duty"):
+                chart.setToolTip(DUTY_TIP)
             graphs.addWidget(chart)
             for name, color in signals:
                 self.lines.append(chart.plot(name=name, pen=pg.mkPen(color, width=2)))
@@ -312,7 +318,8 @@ class Dashboard(QWidget):
         self.tabs = tabs
         return tabs
 
-    def button(self, layout, title, callback, flash=True):
+    def button(self, layout, title, callback):
+        # Efek klik ada di QSS (:pressed menekan tombol ke bawah), tanpa animasi kedip.
         b = QPushButton(title)
         layout.addWidget(b)
 
@@ -322,12 +329,6 @@ class Dashboard(QWidget):
             except Exception as exc:
                 self.notify(str(exc), "error")
 
-        if flash:
-            anim = QVariantAnimation(b, startValue=QColor(style.ACCENT), endValue=QColor("#1f3a37"),
-                                     duration=220)
-            anim.valueChanged.connect(lambda c: b.setStyleSheet(f"background:{c.name()};"))
-            anim.finished.connect(lambda: b.setStyleSheet(""))
-            b.clicked.connect(anim.start)
         b.clicked.connect(invoke)
         return b
 
@@ -339,8 +340,9 @@ class Dashboard(QWidget):
         self.note.style().polish(self.note)
 
     def set_badge(self, text, st):
+        bg, fg, border = style.BADGE[st]
         self.badge.setText(text)
-        self.badge.setStyleSheet(f"background:{style.STATE_COLORS[st]};")
+        self.badge.setStyleSheet(f"background:{bg};color:{fg};border:1px solid {border};")
 
     def set_busy(self, button, busy):
         if busy:
@@ -475,7 +477,7 @@ class Dashboard(QWidget):
         for line in self.lines:
             line.setData([], [])
         self.rpm.setText("—")
-        self.power.setText("PWM — · V — · I —")
+        self.power.setText("Duty — · V — · I —")
         self.state.setText("—")
         self.set_badge("OFFLINE", None)
         self.set_running(False)
@@ -784,7 +786,7 @@ class Dashboard(QWidget):
             line.setData(t, data)
         self.set_running(r.st in (1, 2, 3) or self.start_pending or self.exp is not None)
         self.rpm.setText(f"{r.rpm10 / 10:.1f} RPM")
-        self.power.setText(f"PWM {r.u10 / 10:.1f}%  ·  {r.v_mV / 1000:.2f} V  ·  {r.i_mA} mA")
+        self.power.setText(f"Duty {r.u10 / 10:.1f}%  ·  {r.v_mV / 1000:.2f} V  ·  {r.i_mA} mA")
         fault = self.link.status.get("fault", "0") if self.link else "0"
         name = FAULTS[int(fault)] if fault.isdigit() and int(fault) < len(FAULTS) else fault
         self.state.setText(f"{MODES[r.md]} · DIR {r.dr} · SP {r.sp} RPM · fault {name}")
