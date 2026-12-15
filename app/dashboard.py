@@ -58,32 +58,8 @@ from timeline import Timeline  # noqa: E402
 FAULTS = ["—", "COMM", "OVERSPEED", "STALL", "OVERCURRENT", "UNDERVOLT", "OVERVOLT",
           "ENC_SIGN", "REV_TIMEOUT", "OVERRUN"]
 OL_NA = "Tidak berlaku untuk OL: OL dikendalikan duty, bukan target RPM."
-DUTY_TIP = ("Duty efektif ke motor per tick 20 ms dari kontroler. Sinyal PWM sendiri 0/1 (≈1 kHz) "
-            "dan tidak dikirim ke PC; lihat panel ilustrasi di bawah.")
-PWM_PERIODS = 3  # periode 1 ms yang digambar (analogWrite bawaan Arduino Due ≈1 kHz, belum diukur)
-PWM_TIP = ("Ilustrasi gelombang PWM yang digambar aplikasi dari duty terakhir, bukan hasil ukur. "
-           "Lebar pulsa = duty efektif ke motor, dibulatkan 8 bit seperti firmware (duty×255). "
-           "Di pin D3 saat arah CW, firmware mengirim 255 − duty (level terbalik); driver membaliknya lagi.")
-
-
-def pwm_wave(u10, periods=PWM_PERIODS):
-    """Titik gelombang kotak 0/1 untuk duty u10 (‰), mengikuti kuantisasi mapDrive di firmware."""
-    counts = max(0, min(255, (u10 * 255 + 500) // 1000))
-    fraction = counts / 255
-    xs, ys = [], []
-    for k in range(periods):
-        if fraction >= 1:
-            xs += [k, k + 1]
-            ys += [1, 1]
-        elif fraction > 0:
-            xs += [k, k, k + fraction, k + fraction]
-            ys += [0, 1, 1, 0]
-        else:
-            xs += [k]
-            ys += [0]
-    xs.append(periods)
-    ys.append(ys[-1])
-    return xs, ys, fraction
+DUTY_TIP = ("Duty = persen waktu sinyal PWM di pin D3 bernilai 1. Sinyal PWM sendiri 0/1 (kHz); "
+            "yang ditampilkan adalah duty per tick 20 ms dari kontroler.")
 TABLE = [
     ("Mode", None, "Mode kontrol dan nomor ulangan."),
     ("Rise (s)", "rise_s", "Waktu naik dari 10% ke 90% perubahan respons."),
@@ -339,21 +315,6 @@ class Dashboard(QWidget):
             graphs.addWidget(chart)
             for name, color in signals:
                 self.lines.append(chart.plot(name=name, pen=pg.mkPen(color, width=2)))
-            graphs.setStretch(graphs.count() - 1, 3 if title.startswith("Kecepatan") else 2)
-        self.pwm_chart = pg.PlotWidget(background=style.PLOT_BG)
-        self.pwm_chart.setFixedHeight(130)
-        self.pwm_chart.setToolTip(PWM_TIP)
-        self.pwm_chart.setMouseEnabled(x=False, y=False)
-        self.pwm_chart.hideButtons()
-        self.pwm_chart.setXRange(0, PWM_PERIODS, padding=0.02)
-        self.pwm_chart.setYRange(-0.15, 1.15, padding=0)
-        self.pwm_chart.getAxis("left").setTicks([[(0, "0"), (1, "1")]])
-        self.pwm_chart.setLabel("bottom", "Waktu (ms)")
-        self.pwm_chart.showGrid(x=True, y=False, alpha=0.15)
-        self.pwm_curve = self.pwm_chart.plot(pen=pg.mkPen("#8eb3f8", width=2))
-        graphs.addWidget(self.pwm_chart)
-        self.pwm_counts = None
-        self.update_pwm_wave(0)
         tabs.addTab(live, "Live")
 
         exp = QWidget()
@@ -435,17 +396,6 @@ class Dashboard(QWidget):
 
         b.clicked.connect(invoke)
         return b
-
-    def update_pwm_wave(self, u10):
-        xs, ys, fraction = pwm_wave(u10)
-        counts = round(fraction * 255)
-        if counts == self.pwm_counts:
-            return  # gambar ulang hanya saat lebar pulsa berubah
-        self.pwm_counts = counts
-        self.pwm_curve.setData(xs, ys)
-        self.pwm_chart.setTitle(
-            f"PWM (ilustrasi dari duty) · duty efektif {fraction * 100:.1f}% · HIGH {fraction:.2f} ms dari 1 ms",
-            color=style.MUTED, size="9pt")
 
     def clear_live_plot(self):
         self.trace.clear()
@@ -610,7 +560,6 @@ class Dashboard(QWidget):
         for line in self.lines:
             line.setData([], [])
         self.rpm.setText("—")
-        self.update_pwm_wave(0)
         self.power.setText("Duty — · V — · I —")
         self.state.setText("—")
         self.set_badge("OFFLINE", None)
@@ -995,7 +944,6 @@ class Dashboard(QWidget):
         self.set_running(r.st in (1, 2, 3) or self.start_pending or self.stop_pending or self.exp is not None)
         self.rpm.setText(f"{r.rpm10 / 10:.1f} RPM")
         self.power.setText(f"Duty {r.u10 / 10:.1f}%  ·  {r.v_mV / 1000:.2f} V  ·  {r.i_mA} mA")
-        self.update_pwm_wave(r.u10)
         fault = self.link.status.get("fault", "0") if self.link else "0"
         name = FAULTS[int(fault)] if fault.isdigit() and int(fault) < len(FAULTS) else fault
         self.state.setText(f"{MODES[r.md]} · DIR {r.dr} · SP {r.sp} RPM · fault {name}")
