@@ -108,6 +108,22 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(self.win.gains[1].isEnabled())
         self.assertFalse(self.win.gains[2].isEnabled())
 
+    def test_clear_signal_buttons(self):
+        self.connect(FakePort())
+        self.pump.until(lambda: len(self.win.trace) > 5, 2)
+        self.win.clearlivebtn.click()
+        self.assertEqual(len(self.win.trace), 0)
+        self.assertIsNone(self.win.lines[0].getData()[0])
+        self.win.compare.plot([0, 1], [0, 1], name="uji")
+        self.win.clearexpbtn.click()
+        self.assertEqual(self.win.compare.getPlotItem().listDataItems(), [])
+        self.assertEqual(len(self.win.compare.getPlotItem().legend.items), 0)
+        self.assertTrue(self.pump.until(lambda: len(self.win.trace) > 0, 2), "telemetri tetap masuk")
+
+    def test_spin_step_does_not_select_text(self):
+        self.win.sp.stepBy(1)
+        self.assertFalse(self.win.sp.lineEdit().hasSelectedText())
+
     def test_single_instance(self):
         first = single_instance()
         self.assertIsNotNone(first)

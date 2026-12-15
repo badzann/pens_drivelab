@@ -16,6 +16,7 @@ from queue import Empty
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QDir, QLockFile, Qt, QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -69,8 +70,20 @@ TABLE = [
 ]
 
 
+class Spin(QDoubleSpinBox):
+    """Isian angka tanpa seleksi otomatis: saat fokus atau +/− hanya kursor yang berkedip."""
+
+    def stepBy(self, steps):
+        super().stepBy(steps)
+        self.lineEdit().deselect()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        QTimer.singleShot(0, self.lineEdit().deselect)
+
+
 def number(low, high, value, digits=0, tip=""):
-    field = QDoubleSpinBox()
+    field = Spin()
     field.setDecimals(digits)
     field.setRange(low, high)
     field.setValue(value)
@@ -242,6 +255,11 @@ class Dashboard(QWidget):
         tabs = QTabWidget()
         live = QWidget()
         graphs = QVBoxLayout(live)
+        tools = QHBoxLayout()
+        tools.addStretch()
+        self.clearlivebtn = self.tool_button(tools, "Bersihkan sinyal", self.clear_live_plot,
+                                             "Kosongkan grafik live. Telemetri dan rekaman CSV tidak terpengaruh.")
+        graphs.addLayout(tools)
         self.lines = []
         for title, signals in [("Kecepatan (RPM)", [("PV", style.ACCENT), ("Setpoint", style.WARN)]),
                                ("Duty (%)", [("Duty", "#8eb3f8")])]:
@@ -283,7 +301,12 @@ class Dashboard(QWidget):
                 grid.addWidget(w, r, 1 + c, 1, 2 if len(fields) == 1 else 1)
         self.quant = QCheckBox("Prediksi dengan kuantisasi PWM dan encoder")
         self.quant.setToolTip("Prediksi SIMC memperhitungkan resolusi PWM 8 bit dan encoder 3,75 RPM.")
-        grid.addWidget(self.quant, len(rows), 0, 1, 3)
+        option_row = QHBoxLayout()
+        option_row.addWidget(self.quant)
+        option_row.addStretch()
+        self.clearexpbtn = self.tool_button(option_row, "Bersihkan sinyal", self.clear_experiment_plot,
+                                            "Hapus kurva di grafik respons. Tabel dan teks hasil tetap.")
+        grid.addLayout(option_row, len(rows), 0, 1, 3)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
         self.benchbtn = self.button(buttons, "Benchmark 3×", lambda: self.experiment("BENCH"))
@@ -331,6 +354,21 @@ class Dashboard(QWidget):
 
         b.clicked.connect(invoke)
         return b
+
+    def tool_button(self, layout, title, callback, tip):
+        b = self.button(layout, title, callback)
+        b.setObjectName("tool")
+        b.setIcon(QIcon(str(Path(style.ICONS) / "clear.svg")))
+        b.setToolTip(tip)
+        return b
+
+    def clear_live_plot(self):
+        self.trace.clear()
+        for line in self.lines:
+            line.setData([], [])
+
+    def clear_experiment_plot(self):
+        self.compare.clear()
 
     # ------------------------------------------------------------ umpan balik
     def notify(self, text, level="info"):
