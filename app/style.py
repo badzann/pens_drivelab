@@ -45,22 +45,18 @@ QLineEdit, QDoubleSpinBox, QComboBox {{ background:#1b2930; border:1px solid {BO
     selection-background-color:#2a5650; selection-color:{TEXT}; }}
 QLineEdit:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color:{ACCENT}; }}
 QDoubleSpinBox:disabled, QComboBox:disabled, QLineEdit:disabled {{ color:#4e5f65; border-color:#202c31; }}
-/* Isian angka: tombol turun (−) di kiri, naik (+) di kanan. */
-QDoubleSpinBox {{ padding-left:30px; padding-right:30px; }}
-QDoubleSpinBox::down-button, QDoubleSpinBox::up-button {{ subcontrol-origin:border; width:24px;
-    background:#21413e; border:none; }}
-QDoubleSpinBox::down-button {{ subcontrol-position:left; border-right:1px solid {BORDER};
-    border-top-left-radius:4px; border-bottom-left-radius:4px; }}
-QDoubleSpinBox::up-button {{ subcontrol-position:right; border-left:1px solid {BORDER};
-    border-top-right-radius:4px; border-bottom-right-radius:4px; }}
-QDoubleSpinBox::down-button:hover, QDoubleSpinBox::up-button:hover {{ background:#2a5650; }}
-QDoubleSpinBox::down-button:pressed, QDoubleSpinBox::up-button:pressed {{ background:#143230; }}
-QDoubleSpinBox::down-button:disabled, QDoubleSpinBox::up-button:disabled {{ background:#18242a; }}
-QDoubleSpinBox::down-arrow {{ image:url({ICONS}/minus.svg); width:12px; height:12px; }}
-QDoubleSpinBox::up-arrow {{ image:url({ICONS}/plus.svg); width:12px; height:12px; }}
-QDoubleSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:off {{ image:url({ICONS}/minus_dim.svg); }}
-QDoubleSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:off {{ image:url({ICONS}/plus_dim.svg); }}
-QPushButton#tool {{ padding:3px 10px; min-height:18px; }}
+/* Isian angka: ^ dan v bertumpuk di kanan, di dalam kotak. Roda mouse juga mengubah nilai. */
+QDoubleSpinBox {{ padding-right:20px; }}
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ subcontrol-origin:border; width:16px;
+    background:transparent; border:none; border-left:1px solid {BORDER}; }}
+QDoubleSpinBox::up-button {{ subcontrol-position:top right; border-top-right-radius:4px; }}
+QDoubleSpinBox::down-button {{ subcontrol-position:bottom right; border-bottom-right-radius:4px; }}
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{ background:#2a5650; }}
+QDoubleSpinBox::up-button:pressed, QDoubleSpinBox::down-button:pressed {{ background:#143230; }}
+QDoubleSpinBox::up-arrow {{ image:url({ICONS}/up.svg); width:9px; height:9px; }}
+QDoubleSpinBox::down-arrow {{ image:url({ICONS}/down.svg); width:9px; height:9px; }}
+QDoubleSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:off {{ image:url({ICONS}/up_dim.svg); }}
+QDoubleSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:off {{ image:url({ICONS}/down_dim.svg); }}
 /* Tombol timbul: garis bawah tebal. Saat ditekan garis tebal pindah ke atas, jadi
    tombol dan teksnya turun 2 px seperti tombol fisik. Tanpa animasi kedip. */
 QPushButton {{ background:#21413e; color:#adf6e5; border:1px solid #406761;

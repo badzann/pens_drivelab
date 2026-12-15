@@ -119,11 +119,18 @@ class DashboardTests(unittest.TestCase):
     def test_clear_signal_buttons(self):
         self.connect(FakePort())
         self.pump.until(lambda: len(self.win.trace) > 5, 2)
-        self.win.clearlivebtn.click()
+        live_speed, live_duty, experiment = self.win.clear_buttons
+        item = self.win.compare.getPlotItem()
+        self.assertEqual(experiment.pos().x(), 18, "di sebelah tombol A pyqtgraph (lebar 14 px)")
+        self.assertFalse(experiment.isVisible(), "seperti tombol A: tersembunyi sampai kursor di grafik")
+        item.mouseHovering = True
+        item.updateButtons()
+        self.assertTrue(experiment.isVisible())
+        live_duty.clicked.emit(live_duty)
         self.assertEqual(len(self.win.trace), 0)
         self.assertIsNone(self.win.lines[0].getData()[0])
         self.win.compare.plot([0, 1], [0, 1], name="uji")
-        self.win.clearexpbtn.click()
+        experiment.clicked.emit(experiment)
         self.assertEqual(self.win.compare.getPlotItem().listDataItems(), [])
         self.assertEqual(len(self.win.compare.getPlotItem().legend.items), 0)
         self.assertTrue(self.pump.until(lambda: len(self.win.trace) > 0, 2), "telemetri tetap masuk")
@@ -131,6 +138,11 @@ class DashboardTests(unittest.TestCase):
     def test_spin_step_does_not_select_text(self):
         self.win.sp.stepBy(1)
         self.assertFalse(self.win.sp.lineEdit().hasSelectedText())
+
+    def test_connect_button_matches_port_height(self):
+        self.win.show()
+        app.processEvents()
+        self.assertEqual(self.win.connbtn.height(), self.win.port.height())
 
     def test_single_instance(self):
         first = single_instance()

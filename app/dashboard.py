@@ -15,7 +15,7 @@ from queue import Empty
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QDir, QLockFile, Qt, QTimer
+from PySide6.QtCore import QDir, QLockFile, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -82,6 +83,19 @@ class Spin(QDoubleSpinBox):
         QTimer.singleShot(0, self.lineEdit().deselect)
 
 
+class FitScroll(QScrollArea):
+    """Area gulir yang tidak tumbuh melebihi isinya (tidak ada celah kosong di layar penuh)."""
+
+    def __init__(self):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+
+    def sizeHint(self):
+        hint = self.widget().sizeHint() if self.widget() else super().sizeHint()
+        frame = 2 * self.frameWidth()
+        return QSize(hint.width() + frame, hint.height() + frame)
+
+
 def number(low, high, value, digits=0, tip=""):
     field = Spin()
     field.setDecimals(digits)
@@ -128,6 +142,7 @@ class Dashboard(QWidget):
         self.pending = {}
         self.busy = set()
         self.serial_no = 0
+        self.clear_buttons = []
         self.setWindowTitle("PENS DriveLab")
         self.resize(1280, 720)
         self.setMinimumSize(1000, 600)
@@ -195,17 +210,17 @@ class Dashboard(QWidget):
                                       ("Kd (s)", self.gains[2]), ("Filter D (ms)", self.tf),
                                       ("Anti-windup", self.aw)])
 
-        box.addStretch()
-        scroll = QScrollArea()
+        scroll = FitScroll()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(body)
-        # Tombol aksi di luar area gulir supaya selalu terlihat di layar 768 px.
+        # Tombol aksi langsung di bawah isian dan di luar area gulir: di layar penuh tidak ada
+        # celah di tengah, di layar 768 px isian yang menggulir, tombol tetap terlihat.
         column = QWidget()
         outer = QVBoxLayout(column)
         outer.setContentsMargins(0, 0, 0, 4)
         outer.setSpacing(6)
-        outer.addWidget(scroll, 1)
+        outer.addWidget(scroll)
         connection = QHBoxLayout()
         outer.addLayout(connection)
         self.port = QComboBox()
@@ -228,6 +243,7 @@ class Dashboard(QWidget):
         self.clearbtn.setToolTip("Hapus fault. Hanya diterima saat motor berhenti dan penyebabnya hilang.")
         self.recbtn = self.button(row, "Rekam CSV", self.toggle_record)
         self.recbtn.setToolTip("Rekam telemetri ke folder runs (CSV + JSON).")
+        outer.addStretch(1)
         column.setMinimumWidth(320)
         return column
 
@@ -241,7 +257,7 @@ class Dashboard(QWidget):
         parent.addWidget(box)
         return box
 
-    def chart(self, title):
+    def chart(self, title, clear=None, clear_tip=""):
         c = pg.PlotWidget(background=style.PLOT_BG)
         c.setLabel("left", title)
         c.setLabel("bottom", "Waktu MCU (s)")
@@ -249,21 +265,46 @@ class Dashboard(QWidget):
         c.setClipToView(True)
         c.setDownsampling(auto=True, mode="peak")
         c.addLegend(offset=(10, 5))
+        if clear:
+            self.add_clear_button(c, clear, clear_tip)
         return c
+
+    def add_clear_button(self, chart, callback, tip):
+        """Tombol hapus kecil di pojok kiri bawah grafik, di sebelah tombol "A" pyqtgraph.
+
+        Seperti tombol "A", hanya muncul saat kursor berada di atas grafik.
+        """
+        item = chart.getPlotItem()
+        icon = QIcon(str(Path(style.ICONS) / "clear.svg")).pixmap(28, 28)
+        btn = pg.ButtonItem(pixmap=icon, width=14, parentItem=item)
+        btn.setToolTip(tip)
+        btn.clicked.connect(lambda _: callback())
+        btn.hide()
+
+        def place():
+            btn.setPos(18, item.size().height() - 14)
+
+        original = item.updateButtons
+
+        def update_buttons():
+            original()
+            btn.setVisible(item.mouseHovering)
+
+        item.updateButtons = update_buttons
+        item.geometryChanged.connect(place)
+        place()
+        self.clear_buttons.append(btn)
+        return btn
 
     def build_tabs(self):
         tabs = QTabWidget()
         live = QWidget()
         graphs = QVBoxLayout(live)
-        tools = QHBoxLayout()
-        tools.addStretch()
-        self.clearlivebtn = self.tool_button(tools, "Bersihkan sinyal", self.clear_live_plot,
-                                             "Kosongkan grafik live. Telemetri dan rekaman CSV tidak terpengaruh.")
-        graphs.addLayout(tools)
         self.lines = []
         for title, signals in [("Kecepatan (RPM)", [("PV", style.ACCENT), ("Setpoint", style.WARN)]),
                                ("Duty (%)", [("Duty", "#8eb3f8")])]:
-            chart = self.chart(title)
+            chart = self.chart(title, self.clear_live_plot,
+                               "Bersihkan sinyal live. Telemetri dan rekaman CSV tidak terpengaruh.")
             if title.startswith("Duty"):
                 chart.setToolTip(DUTY_TIP)
             graphs.addWidget(chart)
@@ -301,12 +342,7 @@ class Dashboard(QWidget):
                 grid.addWidget(w, r, 1 + c, 1, 2 if len(fields) == 1 else 1)
         self.quant = QCheckBox("Prediksi dengan kuantisasi PWM dan encoder")
         self.quant.setToolTip("Prediksi SIMC memperhitungkan resolusi PWM 8 bit dan encoder 3,75 RPM.")
-        option_row = QHBoxLayout()
-        option_row.addWidget(self.quant)
-        option_row.addStretch()
-        self.clearexpbtn = self.tool_button(option_row, "Bersihkan sinyal", self.clear_experiment_plot,
-                                            "Hapus kurva di grafik respons. Tabel dan teks hasil tetap.")
-        grid.addLayout(option_row, len(rows), 0, 1, 3)
+        grid.addWidget(self.quant, len(rows), 0, 1, 3)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
         self.benchbtn = self.button(buttons, "Benchmark 3×", lambda: self.experiment("BENCH"))
@@ -317,7 +353,8 @@ class Dashboard(QWidget):
         self.idbtn.setToolTip("Step duty open-loop, fit model FOPDT, lalu hitung usulan gain SIMC.")
         self.acceptbtn = self.button(buttons, "Terapkan usulan", self.accept)
         self.acceptbtn.setToolTip("Kirim gain usulan SIMC ke firmware setelah konfirmasi. Tidak menyalakan motor.")
-        self.compare = self.chart("Respons step (RPM)")
+        self.compare = self.chart("Respons step (RPM)", self.clear_experiment_plot,
+                                  "Bersihkan kurva respons. Tabel dan teks hasil tetap.")
         results = QSplitter(Qt.Vertical)
         results.addWidget(self.compare)
         layout.addWidget(results, 1)
@@ -353,13 +390,6 @@ class Dashboard(QWidget):
                 self.notify(str(exc), "error")
 
         b.clicked.connect(invoke)
-        return b
-
-    def tool_button(self, layout, title, callback, tip):
-        b = self.button(layout, title, callback)
-        b.setObjectName("tool")
-        b.setIcon(QIcon(str(Path(style.ICONS) / "clear.svg")))
-        b.setToolTip(tip)
         return b
 
     def clear_live_plot(self):
@@ -838,6 +868,11 @@ class Dashboard(QWidget):
             if r.st == 4:
                 self.notify(f"FAULT {name}. Tunggu poros berhenti, atasi penyebabnya, lalu Clear fault.", "error")
             self.refresh_enabled()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Tombol Hubungkan/Putuskan setinggi kotak port (ukuran baru pasti setelah QSS diterapkan).
+        self.connbtn.setFixedHeight(self.port.sizeHint().height())
 
     def closeEvent(self, event):
         self.exp = None
