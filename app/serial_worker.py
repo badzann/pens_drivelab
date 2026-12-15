@@ -1,7 +1,7 @@
 """Satu thread untuk semua I/O perintah serial. Thread GUI tidak pernah menunggu ack.
 
 GUI memanggil open/submit/stop/close (tidak memblok). Hasil kembali lewat signal:
-linkUp(info), linkDown(alasan), done(tag, ok, pesan). Telemetri F tetap dibaca thread
+linkUp(info), linkDown(alasan), done(tag, ok, pesan, kegagalan). Telemetri F dibaca thread
 pembaca milik Link dan dikuras GUI dari link.fq tanpa menunggu.
 
 stop() dan close() mendahului antrean: perintah normal yang belum terkirim dibatalkan,
@@ -26,7 +26,7 @@ STOP_LOST = "STOP tidak di-ack. Matikan catu 24 V dan periksa kabel USB."
 class SerialWorker(QObject):
     linkUp = Signal(object)
     linkDown = Signal(str)
-    done = Signal(str, bool, str)
+    done = Signal(str, bool, str, object)  # kegagalan: (jenis, perintah) atau None
 
     def __init__(self):
         super().__init__()
@@ -72,7 +72,7 @@ class SerialWorker(QObject):
                 self._normal.append(item)
             self._cv.notify()
         for tag in dropped:
-            self.done.emit(tag, False, cancel_message)
+            self.done.emit(tag, False, cancel_message, ("cancelled", None))
 
     # ------------------------------------------------ thread worker
     def _run(self):
@@ -129,11 +129,11 @@ class SerialWorker(QObject):
     def _cmds(self, tag, commands):
         link = self.link
         if not link or not link.alive:
-            self.done.emit(tag, False, "Hubungkan Arduino Due.")
+            self.done.emit(tag, False, "Hubungkan Arduino Due.", ("offline", None))
             return
         for command in commands:
             if self._cancel.is_set():
-                self.done.emit(tag, False, "Dibatalkan oleh STOP.")
+                self.done.emit(tag, False, "Dibatalkan oleh STOP.", ("cancelled", command[0]))
                 return
             verb = command[0]
             try:
@@ -141,33 +141,36 @@ class SerialWorker(QObject):
             except CommandCancelled:
                 if link.epoch != self._epoch:
                     self._close("MCU memulai sesi baru (reset). Hubungkan kembali.", bye=False)
-                self.done.emit(tag, False, "Perintah dibatalkan.")
+                self.done.emit(tag, False, "Perintah dibatalkan.", ("cancelled", verb))
                 return
             except TimeoutError:
-                self.done.emit(tag, False, f"Tidak ada ack untuk {verb}. Periksa kabel USB.")
+                self.done.emit(tag, False, f"Tidak ada ack untuk {verb}. Periksa kabel USB.",
+                               ("timeout", verb))
                 return
             except Exception as exc:
-                self.done.emit(tag, False, f"Port serial error: {exc}")
+                self.done.emit(tag, False, f"Port serial error: {exc}", ("io", verb))
                 self._close(f"Port serial error: {exc}", bye=False)
                 return
             if code:
-                self.done.emit(tag, False, f"{verb} ditolak: {ACK_NAMES.get(code, code)} {detail}".strip())
+                self.done.emit(tag, False, f"{verb} ditolak: {ACK_NAMES.get(code, code)} {detail}".strip(),
+                               ("rejected", verb))
                 return
-        self.done.emit(tag, True, "")
+        self.done.emit(tag, True, "", None)
 
     def _stop(self, tag, verb):
         link = self.link
         if not link or not link.alive:
-            self.done.emit(tag, False, "Hubungkan Arduino Due.")
+            self.done.emit(tag, False, "Hubungkan Arduino Due.", ("offline", verb))
             return
         try:
             code, detail = link.command(verb)
-        except Exception:
-            self.done.emit(tag, False, STOP_LOST)
+        except Exception as exc:
+            kind = "timeout" if isinstance(exc, TimeoutError) else "io"
+            self.done.emit(tag, False, STOP_LOST, (kind, verb))
             self._close(STOP_LOST, bye=False)
             return
         message = "" if not code else f"{verb} ditolak: {ACK_NAMES.get(code, code)} {detail}".strip()
-        self.done.emit(tag, not code, message)
+        self.done.emit(tag, not code, message, ("rejected", verb) if code else None)
 
     def _close(self, reason, bye=True):
         link, self.link = self.link, None
@@ -178,4 +181,4 @@ class SerialWorker(QObject):
                 except Exception:
                     pass
             link.close()
-        self.linkDown.emit(reason)
+            self.linkDown.emit(reason)

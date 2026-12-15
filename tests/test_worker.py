@@ -44,7 +44,7 @@ class WorkerTests(unittest.TestCase):
     def setUp(self):
         self.worker = SerialWorker()
         self.results, self.down, self.up = {}, [], []
-        self.worker.done.connect(lambda tag, ok, msg: self.results.__setitem__(tag, (ok, msg)))
+        self.worker.done.connect(lambda tag, ok, msg, failure: self.results.__setitem__(tag, (ok, msg)))
         self.worker.linkDown.connect(self.down.append)
         self.worker.linkUp.connect(self.up.append)
         self.pump = Pump()
@@ -134,6 +134,41 @@ class WorkerTests(unittest.TestCase):
         self.worker.submit("setup", [("GAINS", 0.5, 0, 0)])
         self.assertTrue(self.pump.until(lambda: "setup" in self.results, 2))
         self.assertGreaterEqual(sum(raw.startswith(b"$H,") for raw in port.frames), 2)
+
+    def test_ack_before_cancel_is_not_discarded(self):
+        port = FakePort(silent={"SP"})
+        self.connect(port)
+        link = self.worker.link
+        cid = link.next_id
+        self.worker.submit("apply", [("SP", 200)])
+        self.assertTrue(self.pump.until(lambda: "SP" in port.verbs, 1))
+        with link.ack_cv:  # kedua kejadian sudah ada ketika worker bangun
+            link.acks[cid] = (0, "")
+            self.worker.stop()
+        self.assertTrue(self.pump.until(lambda: "stop" in self.results, 2))
+        self.assertEqual(self.results["apply"], (True, ""))
+        self.assertEqual(port.controls()[2:], [["SP", "200"], ["STOP"]])
+
+    def test_timeout_reports_verb_separately(self):
+        port = FakePort(silent={"START"})
+        self.connect(port)
+        received = []
+        self.worker.done.connect(lambda *args: received.append(args))
+        self.worker.submit("start", [("START",)])
+        self.assertTrue(self.pump.until(lambda: received, 2))
+        self.assertEqual(received[0][3:], (("timeout", "START"),))
+
+    def test_second_close_after_boot_does_not_repeat_link_down(self):
+        port = FakePort(silent={"SP"})
+        self.connect(port)
+        self.worker.submit("apply", [("SP", 200)])
+        self.assertTrue(self.pump.until(lambda: "SP" in port.verbs, 1))
+        port._push("E,1,BOOT,2")
+        self.assertTrue(self.pump.until(lambda: self.down, 2))
+        self.worker.close("reset via Timeline")
+        self.worker.submit("barrier", [("SP", 200)])
+        self.assertTrue(self.pump.until(lambda: "barrier" in self.results, 1))
+        self.assertEqual(len(self.down), 1)
 
     def test_stop_without_ack_drops_link(self):
         port = FakePort(silent={"STOP"})

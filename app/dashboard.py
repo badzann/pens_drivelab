@@ -4,6 +4,7 @@ Thread GUI tidak pernah menunggu ack: semua perintah lewat SerialWorker (antrean
 mendahului). Telemetri F dikuras dari antrean Link oleh timer 40 ms (≤25 fps plot).
 """
 
+import csv
 import json
 import os
 import random
@@ -132,6 +133,7 @@ class Dashboard(QWidget):
         self.clock = Timeline()
         self.trace = deque(maxlen=1500)
         self.recorder = Recorder(ROOT / "runs", self.meta)
+        self.disconnect_file_error = ""
         self.exp = None
         self.proposal = None
         self.last_frame = None
@@ -469,7 +471,7 @@ class Dashboard(QWidget):
         self.worker.submit(tag, commands)
         return tag
 
-    def on_done(self, tag, ok, message):
+    def on_done(self, tag, ok, message, failure):
         button, on_ok, on_fail = self.pending.pop(tag, (None, None, None))
         if button:
             self.set_busy(button, False)
@@ -477,7 +479,7 @@ class Dashboard(QWidget):
             if on_ok:
                 on_ok()
         elif on_fail:
-            on_fail(message)
+            on_fail(message, failure)
         else:
             self.notify(message, "error")
 
@@ -532,8 +534,8 @@ class Dashboard(QWidget):
         self.start_pending = False
         self.stop_pending = False
         self.close_on_idle = False
-        self.recorder.close()
         self.worker.close(reason)
+        self.disconnect_file_error = self.close_recording()
         self.refresh_enabled()
 
     def on_link_down(self, reason):
@@ -546,7 +548,10 @@ class Dashboard(QWidget):
         self.start_pending = False
         self.stop_pending = False
         self.close_on_idle = False
-        self.recorder.close()
+        file_error = self.disconnect_file_error or self.close_recording()
+        self.disconnect_file_error = ""
+        if file_error:
+            reason = f"{reason or 'Koneksi ditutup.'} {file_error}"
         self.last_frame = None
         self.last_state = None
         self.trace.clear()
@@ -605,12 +610,12 @@ class Dashboard(QWidget):
         self.refresh_enabled()
         link = self.link
 
-        def finished(message=None):
+        def finished(message=None, failure=None):
             if self.link is not link or self.stop_pending:
                 return
             if message is not None:
                 # Jika ACK START hilang, motor mungkin sudah bergerak. Tetap tawarkan STOP.
-                if "Tidak ada ack untuk START" not in message:
+                if failure != ("timeout", "START"):
                     self.start_pending = False
                     self.refresh_enabled()
                 self.notify(message, "error")
@@ -644,7 +649,7 @@ class Dashboard(QWidget):
             if verb == "STOP":
                 self.notify("STOP diterima. Pantau IDLE dan RPM.", "ok")
 
-        self.pending[tag] = (None, acknowledged, lambda m: self.notify(m, "error"))
+        self.pending[tag] = (None, acknowledged, None)
         self.worker.stop(tag, verb)
 
     def abort_job(self, message):
@@ -652,8 +657,7 @@ class Dashboard(QWidget):
         self.proposal = None
         if self.link:
             self.request_stop("ABORT")
-        self.recorder.close()
-        self.notify(message, "error")
+        self.notify(self.close_recording(message), "error")
         self.refresh_enabled()
 
     def clear_fault(self):
@@ -687,12 +691,21 @@ class Dashboard(QWidget):
             session=self.clock.session,
         )
 
+    def close_recording(self, message=""):
+        self.close_on_idle = False
+        try:
+            self.recorder.close()
+        except (OSError, csv.Error, ValueError) as exc:
+            return f"{message} Gagal menutup CSV: {exc}".strip()
+        return message
+
     def toggle_record(self):
         if self.exp:
             raise ValueError("Eksperimen merekam otomatis.")
         if self.recorder.active:
-            self.recorder.close()
-            self.notify(f"Rekaman disimpan: runs/{self.recorder.path.name}", "ok")
+            error = self.close_recording()
+            self.notify(error or f"Rekaman disimpan: runs/{self.recorder.path.name}",
+                        "error" if error else "ok")
         else:
             self.require_link()
             self.recorder.open("manual")
@@ -759,7 +772,7 @@ class Dashboard(QWidget):
         exp, link = self.exp, self.link
         epoch = link.epoch
 
-        def finished(message=None):
+        def finished(message=None, failure=None):
             # Sinyal Qt lama bisa baru diproses setelah STOP, reset atau sambung ulang.
             if self.exp is not exp or self.link is not link or link.epoch != epoch or not link.alive:
                 return
@@ -877,10 +890,21 @@ class Dashboard(QWidget):
             self.stop_pending = False
             self.refresh_enabled()
         self.trace.append((self.clock.elapsed / 1e6, r.pv10 / 10, r.sp, r.u10 / 10))
-        self.recorder.write(row, self.clock.session)
-        if self.close_on_idle and r.st == 0 and r.u10 == 0:
-            self.recorder.close()
-            self.close_on_idle = False
+        try:
+            self.recorder.write(row, self.clock.session)
+        except (OSError, csv.Error, ValueError) as exc:
+            message = f"Gagal menulis CSV: {exc}"
+            if self.exp:
+                self.abort_job(message)
+            else:
+                self.notify(self.close_recording(message), "error")
+                self.refresh_enabled()
+            return
+        # stop_pending lepas hanya setelah ACK dan F baru. Abaikan IDLE lama di fq.
+        if self.close_on_idle and not self.stop_pending and r.st == 0 and r.u10 == 0:
+            error = self.close_recording()
+            if error:
+                self.notify(error, "error")
             self.refresh_enabled()
         exp = self.exp
         if exp:
@@ -919,11 +943,15 @@ class Dashboard(QWidget):
 
     def closeEvent(self, event):
         self.exp = None
-        self.recorder.close()
         if self.link:
             self.worker.close("")
-        self.worker.shutdown()
-        event.accept()
+        try:
+            error = self.close_recording()
+            if error:
+                print(error, file=sys.stderr)
+        finally:
+            self.worker.shutdown()
+            event.accept()
 
 
 def single_instance():

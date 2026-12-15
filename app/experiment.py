@@ -7,6 +7,7 @@ dikumpulkan di self.out sebagai event dan dikuras GUI setelah tiap advance().
 
 import csv
 import json
+import time
 from datetime import datetime
 
 import numpy as np
@@ -17,6 +18,7 @@ from protocol import COLUMNS
 MODES = ["OL", "P", "PI", "PD", "PID"]
 RPM_PER_PCT = 40  # fakta lab: 15% duty ≈ 600 RPM
 NOT_FOR_OL = ("error_rpm", "error_pct", "IAE", "ISE", "TV_pct", "RMS_du")
+PHASE_TIMEOUT_S = 2  # PHASE + SP/PWM masing-masing bisa menunggu 3 × 250 ms
 
 
 def bench_cap(limit_pct):
@@ -46,17 +48,22 @@ class Recorder:
         meta = dict(self.meta(), started_at=stamp, test_type=kind, protocol=protocol or {})
         self.path.with_suffix(".json").write_text(json.dumps(meta, indent=2))
         self.file = self.path.open("x", newline="")
-        self.writer = csv.writer(self.file)
-        self.writer.writerow(COLUMNS + ["session"])
+        try:
+            self.writer = csv.writer(self.file)
+            self.writer.writerow(COLUMNS + ["session"])
+        except Exception:
+            self.close()
+            raise
 
     def write(self, row, session):
         if self.file:
             self.writer.writerow([*row, session])
 
     def close(self):
-        if self.file:
-            self.file.close()
-            self.file = None
+        # close() bisa gagal saat flush. Jangan pakai ulang writer yang sudah gagal.
+        file, self.file, self.writer = self.file, None, None
+        if file is not None:
+            file.close()
 
 
 class Experiment:
@@ -92,9 +99,15 @@ class Experiment:
 
     def _begin(self):
         self.recorder.open(self.kind, self.protocol())
-        self.phase, self.rows, self.origin = 1, [], None
+        self.rows = []
+        self._expect_phase(1)
         self.send([("TEST", "BEGIN", self.kind)], self._phase_acked)
         self.emit("note", f"{self.kind} {MODES[self.mode]} · ulangan {len(self.runs) + 1}/3")
+
+    def _expect_phase(self, phase, elapsed=None):
+        self.phase, self.origin = phase, None
+        self.wait_since = elapsed
+        self.deadline = time.monotonic() + PHASE_TIMEOUT_S
 
     def _phase_acked(self):
         self.acked = True
@@ -110,10 +123,25 @@ class Experiment:
                     self.begin_trial()
             return
         phase = (row[12] >> 6) & 3
+        if self.origin is None:
+            if self.wait_since is None:
+                self.wait_since = elapsed
+            if (elapsed - self.wait_since >= PHASE_TIMEOUT_S * 1_000_000
+                    or time.monotonic() >= self.deadline):
+                missing = "penanda perubahan" if phase == self.phase and phase > 1 else "telemetri"
+                raise ValueError(f"Batas waktu fase {self.phase}: {missing} tidak diterima.")
+        elif phase != self.phase:
+            raise ValueError(f"Eksperimen terputus di fase {self.phase} (diterima fase {phase}).")
         if not phase:
-            if self.origin is not None:
+            if self.phase != 1:
                 raise ValueError("Eksperimen dihentikan di firmware.")
             return
+        if self.rows:
+            # Sama dengan analysis.columns, tetapi deteksi saat motor masih berjalan.
+            prev = self.rows[-1]
+            dt = (row[1] - prev[1]) % 2**32
+            if (row[0] - prev[0]) % 65536 != 1 or not 10000 <= dt <= 35000:
+                raise ValueError(f"Telemetri terputus di fase {self.phase} (seq {prev[0]} → {row[0]}).")
         self.rows.append(row)
         if phase != self.phase:
             return
@@ -132,7 +160,7 @@ class Experiment:
                 value = ("SP", self.step if following == 2 else self.base)
             else:
                 value = ("PWM", self.us if following == 2 else self.ub)
-            self.phase, self.origin = following, None
+            self._expect_phase(following, elapsed)
             self.send([("TEST", "PHASE", following), value], self._phase_acked)
         else:
             self.phase, self.origin = 0, None

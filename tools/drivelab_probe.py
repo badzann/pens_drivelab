@@ -255,11 +255,12 @@ class Link:
                 self.port.write(wrap(payload))
             with self.ack_cv:
                 self.ack_cv.wait_for(lambda: cancelled() or cid in self.acks, timeout)
+                # ACK yang sudah diterima tetap sah saat STOP, tetapi tidak lintas BOOT.
+                if cid in self.acks and (epoch is None or epoch == self.epoch):
+                    return self.acks.pop(cid)
                 if cancelled():
                     self.acks.pop(cid, None)
                     raise CommandCancelled
-                if cid in self.acks:
-                    return self.acks.pop(cid)
         raise TimeoutError("tidak ada ack untuk %s" % payload)
 
     def connect(self, boot_wait=3.0, cal=None):

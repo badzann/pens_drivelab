@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dashboard import Dashboard, QApplication, single_instance  # noqa: E402
 from fake_port import FakePort  # noqa: E402
+from drivelab_probe import Sample  # noqa: E402
 from test_worker import Pump, app  # noqa: E402,F401
 
 
@@ -200,6 +202,184 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("TEST", self.port.verbs)
         self.assertFalse(w.recorder.active)
 
+    def begin_replay(self, kind="BENCH"):
+        self.connect(FakePort())
+        w = self.win
+        w.timer.stop()
+        w.experiment(kind)
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertTrue(w.recorder.active)
+
+    def frame(self, flags, step=1):
+        seq, stamp, epoch = self.win.clock.previous
+        row = Sample([(seq + step) % 65536, (stamp + step * 20000) % 2**32,
+                      int(bool(flags)), 2, 0, 200, 0, 0, 0, 0, 24000, 0, flags])
+        row.epoch = epoch
+        row.received_at = time.monotonic()
+        return row
+
+    def check_abort(self, reason):
+        w = self.win
+        self.assertIsNone(w.exp)
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertEqual(self.port.controls()[-1], ["ABORT"])
+        self.assertIn(reason, w.note.text())
+        self.assertFalse(w.recorder.active)
+        self.assertEqual(w.table.rowCount(), 0)
+        self.assertFalse(list(w.output.glob("*.metrics.json")))
+
+    def test_no_first_phase(self):
+        self.begin_replay()
+        for _ in range(110):
+            self.win.on_frame(self.frame(0))
+        self.check_abort("fase 1")
+
+    def test_missing_marker(self):
+        self.begin_replay()
+        w = self.win
+        for _ in range(301):
+            w.on_frame(self.frame(64))
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertEqual(w.exp.phase, 2)
+        for _ in range(110):
+            w.on_frame(self.frame(128))  # fase benar, bit perubahan perintah tidak ada
+        self.check_abort("penanda")
+        self.assertEqual(self.port.verbs.count("TEST"), 2)
+
+    def test_unexpected_phase_after_marker(self):
+        self.begin_replay("ID")
+        self.win.on_frame(self.frame(64))
+        self.win.on_frame(self.frame(192))
+        self.check_abort("fase")
+
+    def test_sequence_gap_after_valid_rollover(self):
+        self.begin_replay()
+        w = self.win
+        w.clock.previous = (65534, 2**32 - 30000, w.link.epoch)
+        w.on_frame(self.frame(64))
+        w.on_frame(self.frame(64))
+        self.assertEqual(len(w.exp.rows), 2)
+        w.on_frame(self.frame(64, step=2))
+        self.check_abort("terputus")
+
+    def test_failed_record_open_never_begins(self):
+        self.connect(FakePort())
+        w = self.win
+        with patch.object(w.recorder, "open", side_effect=OSError("disk penuh")):
+            w.benchbtn.click()
+            self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertNotIn("TEST", self.port.verbs)
+        self.check_abort("disk penuh")
+
+    def test_write_and_close_failure_still_aborts(self):
+        self.begin_replay()
+        w = self.win
+        real_file = w.recorder.file
+        w.recorder.file = Mock(wraps=real_file)
+        w.recorder.file.close.side_effect = OSError("flush gagal")
+        w.recorder.writer = Mock()
+        w.recorder.writer.writerow.side_effect = OSError("disk penuh")
+        try:
+            w.on_frame(self.frame(64))
+            self.check_abort("disk penuh")
+            self.assertIn("flush gagal", w.note.text())
+        finally:
+            w.recorder.file = None
+            real_file.close()
+
+    def test_failed_close_does_not_block_disconnect(self):
+        self.begin_replay()
+        w = self.win
+        real_file = w.recorder.file
+        w.recorder.file = Mock(wraps=real_file)
+        w.recorder.file.close.side_effect = OSError("flush gagal")
+        try:
+            w.disconnect("reset")
+            self.assertTrue(self.pump.until(lambda: self.port.closed and w.last_frame is None, 2))
+            self.assertFalse(w.recorder.active)
+            self.assertIn("flush gagal", w.note.text())
+            self.assertIn("reset", w.note.text())
+        finally:
+            w.recorder.file = None
+            real_file.close()
+
+    def test_manual_write_failure_keeps_stop_available(self):
+        self.connect(FakePort())
+        w = self.win
+        w.timer.stop()
+        w.toggle_record()
+        w.recorder.writer = Mock()
+        w.recorder.writer.writerow.side_effect = OSError("disk penuh")
+        w.on_frame(self.frame(64))
+        w.refresh_live()
+        self.assertFalse(w.recorder.active)
+        self.assertIn("disk penuh", w.note.text())
+        self.assertTrue(w.runbtn.isEnabled())
+        w.runbtn.click()
+        self.assertTrue(self.pump.until(lambda: "STOP" in self.port.verbs, 1))
+
+    def test_window_close_failure_still_stops_worker(self):
+        self.begin_replay()
+        w = self.win
+        real_file = w.recorder.file
+        w.recorder.file = Mock(wraps=real_file)
+        w.recorder.file.close.side_effect = OSError("flush gagal")
+        try:
+            event = Mock()
+            w.closeEvent(event)
+            event.accept.assert_called_once()
+            self.assertTrue(self.port.closed)
+            self.assertIn("BYE", self.port.verbs)
+            self.assertFalse(w.recorder.active)
+        finally:
+            w.recorder.file = None
+            real_file.close()
+
+    def test_manual_header_error_releases_file(self):
+        self.connect(FakePort())
+        w = self.win
+        with patch("experiment.csv.writer") as writer:
+            writer.return_value.writerow.side_effect = OSError("header gagal")
+            w.recbtn.click()
+        self.assertIn("header gagal", w.note.text())
+        self.assertFalse(w.recorder.active)
+
+    def test_two_stops_record_until_fresh_idle_once(self):
+        self.begin_replay()
+        w = self.win
+        w.on_frame(self.frame(64))
+        stale_idle = self.frame(0)
+        with patch.object(w.recorder, "close", wraps=w.recorder.close) as close:
+            w.stop()
+            self.assertTrue(self.pump.until(lambda: not w.pending, 1))
+            w.stop()
+            self.assertTrue(self.pump.until(lambda: not w.pending, 1))
+            w.on_frame(stale_idle)
+            self.assertTrue(w.recorder.active)
+            w.on_frame(self.frame(64))
+            # Replay dipercepat bisa berada pada tick jam Windows yang sama dengan ACK.
+            fresh_idle = self.frame(0)
+            fresh_idle.received_at = w.stop_acked_at + 0.020
+            w.on_frame(fresh_idle)
+            w.on_frame(self.frame(0))
+            close.assert_called_once()
+        self.assertFalse(w.recorder.active)
+        self.assertEqual(self.port.verbs.count("STOP"), 2)
+        with w.path.open(newline="") as f:
+            recorded = list(csv.DictReader(f))
+        self.assertEqual([r["st"] for r in recorded[-2:]], ["1", "0"])
+
+    def test_two_stops_leave_manual_recording_open(self):
+        self.connect(FakePort())
+        w = self.win
+        w.toggle_record()
+        for _ in range(2):
+            w.stop()
+            self.assertTrue(self.pump.until(lambda: not w.stop_pending, 2))
+        self.assertTrue(w.recorder.active)
+        w.toggle_record()
+        self.assertFalse(w.recorder.active)
+
     def test_manual_recording_writes_old_format(self):
         self.connect(FakePort())
         self.win.recbtn.click()
@@ -275,12 +455,16 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.win.connbtn.height(), self.win.port.height())
 
     def test_single_instance(self):
-        first = single_instance()
-        self.assertIsNotNone(first)
-        try:
-            self.assertIsNone(single_instance(), "instance kedua harus ditolak")
-        finally:
-            first.unlock()
+        with patch("dashboard.QDir.tempPath", return_value=self.tmp.name):
+            first = single_instance()
+            self.assertIsNotNone(first)
+            try:
+                self.assertIsNone(single_instance(), "instance kedua harus ditolak")
+            finally:
+                first.unlock()
+            reopened = single_instance()
+            self.assertIsNotNone(reopened)
+            reopened.unlock()
 
 
 if __name__ == "__main__":
