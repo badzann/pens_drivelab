@@ -14,7 +14,7 @@ def main(binary, kind):
     win.show()
     with tempfile.TemporaryDirectory() as tmp:
         win.output = Path(tmp)
-        win.attach(open_port("exec:" + binary))
+        win.attach(lambda: open_port("exec:" + binary))
 
         def wait(fn, seconds):
             start = time.monotonic()
@@ -23,7 +23,7 @@ def main(binary, kind):
                 time.sleep(0.008)
             assert fn(), (win.note.text(), win.state.text(), win.result.toPlainText())
 
-        wait(lambda: win.last_frame is not None, 2)
+        wait(lambda: win.last_frame is not None, 6)
         win.limit.setValue(70)
         win.toggle_record()
         win.start()
@@ -61,7 +61,7 @@ def main(binary, kind):
             assert win.proposal is not None
             with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
                 win.accept()
-            win.cmd("GET", "STATUS")
+            win.worker.submit("status", [("GET", "STATUS")])
             wait(
                 lambda: (
                     abs(float(win.link.status["kp"]) - gains[0]) < 0.0002

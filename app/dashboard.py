@@ -1,64 +1,81 @@
-import csv
+"""PENS DriveLab D2: aplikasi desktop.
+
+Thread GUI tidak pernah menunggu ack: semua perintah lewat SerialWorker (antrean, STOP
+mendahului). Telemetri F dikuras dari antrean Link oleh timer 40 ms (≤25 fps plot).
+"""
+
 import json
+import os
 import random
 import sys
 import time
 from collections import deque
-from datetime import datetime
 from pathlib import Path
+from queue import Empty
+
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QDir, QLockFile, Qt, QTimer, QVariantAnimation
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
-    QWidget,
-    QFrame,
-    QLabel,
-    QPushButton,
-    QVBoxLayout,
-    QHBoxLayout,
-    QFormLayout,
-    QSplitter,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
     QLineEdit,
-    QTabWidget,
-    QPlainTextEdit,
     QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
     QScrollArea,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
-    QCheckBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
-from PySide6.QtCore import QVariantAnimation
-from PySide6.QtGui import QColor
 from serial.tools.list_ports import comports
-from analysis import tune, metrics, predict, segments
-from protocol import Fast, COLUMNS
+
+import style
+from experiment import MODES, NOT_FOR_OL, Experiment, Recorder, bench_cap
+from protocol import Fast
+from serial_worker import SerialWorker
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
-from drivelab_probe import Link, open_port, STATES
-from timeline import Timeline
+from drivelab_probe import STATES, open_port  # noqa: E402
+from timeline import Timeline  # noqa: E402
 
-TEAL = "#4edcc4"
-STYLE = """
-QWidget {background:#10181d;color:#e7f1f3;font:10pt 'Segoe UI';}
-QFrame#panel {background:#172328;border:1px solid #324248;border-radius:9px;}
-QFrame#panel QLabel {background:transparent;}
-QLabel#title {font-size:21pt;font-weight:650;}
-QLabel#rpm {font-size:42pt;font-weight:650;color:#4edcc4;}
-QLabel#banner {color:#ffc8c6;background:#48252c;padding:7px;border-radius:4px;}
-QPushButton {background:#21413e;color:#adf6e5;border:1px solid #406761;border-radius:5px;padding:6px 14px;}
-QPushButton:hover {background:#2a5650;border-color:#4edcc4;}
-QPushButton:pressed {background:#143230;padding-top:8px;padding-bottom:4px;}
-QPushButton#run {font-weight:650;min-width:90px;}
-QPushButton#run[running="true"] {background:#7a2a30;color:#ffd9d7;border-color:#c0555c;}
-QPushButton#run[running="true"]:hover {background:#923840;}
-QPushButton#run[running="true"]:pressed {background:#4f1a1f;}
-QSlider::groove:horizontal {height:5px;background:#34464e;}
-QSlider::handle:horizontal {background:#4edcc4;width:13px;margin:-5px 0;border-radius:5px;}
-"""
+FAULTS = ["—", "COMM", "OVERSPEED", "STALL", "OVERCURRENT", "UNDERVOLT", "OVERVOLT",
+          "ENC_SIGN", "REV_TIMEOUT", "OVERRUN"]
+OL_NA = "Tidak berlaku untuk OL: OL dikendalikan duty, bukan target RPM."
+TABLE = [
+    ("Mode", None, "Mode kontrol dan nomor ulangan."),
+    ("Rise (s)", "rise_s", "Waktu naik dari 10% ke 90% perubahan respons."),
+    ("OS (%)", "OS_pct", "Overshoot: puncak di atas nilai akhir, dalam persen perubahan."),
+    ("Settling (s)", "settle_s", "Waktu sampai respons tetap di pita ±2% nilai akhir."),
+    ("RPM akhir", "rpm_final", "Rerata RPM pada 2 detik terakhir fase step."),
+    ("Error (RPM)", "error_rpm", "Target step dikurangi RPM akhir."),
+    ("IAE", "IAE", "Integral |error| 0–8 s; error dalam satuan duty (RPM/40)."),
+    ("TV duty", "TV_pct", "Total variasi duty 0–8 s: jumlah |perubahan duty| dalam %."),
+]
+
+
+def number(low, high, value, digits=0, tip=""):
+    field = QDoubleSpinBox()
+    field.setDecimals(digits)
+    field.setRange(low, high)
+    field.setValue(value)
+    field.setSingleStep(10 ** -min(2, digits))
+    field.setToolTip(tip)
+    return field
 
 
 def label(text, name):
@@ -67,190 +84,235 @@ def label(text, name):
     return widget
 
 
-def panel():
-    widget = QFrame()
-    widget.setObjectName("panel")
-    layout = QVBoxLayout(widget)
-    layout.setContentsMargins(18, 18, 18, 18)
-    layout.setSpacing(10)
-    return widget, layout
-
-
-MODES = ["OL", "P", "PI", "PD", "PID"]
-
-
-def number(low, high, value, digits=0):
-    field = QDoubleSpinBox()
-    field.setDecimals(digits)
-    field.setRange(low, high)
-    field.setValue(value)
-    field.setSingleStep(10 ** -min(2, digits))
-    return field
+def combo(items, tip=""):
+    widget = QComboBox()
+    widget.addItems(items)
+    widget.setToolTip(tip)
+    return widget
 
 
 class Dashboard(QWidget):
     def __init__(self):
         super().__init__()
+        self.worker = SerialWorker()
+        self.worker.linkUp.connect(self.on_link_up)
+        self.worker.linkDown.connect(self.on_link_down)
+        self.worker.done.connect(self.on_done)
         self.link = None
+        self.connecting = False
+        self.calibration = {}
         self.clock = Timeline()
         self.trace = deque(maxlen=1500)
-        self.close_on_idle = False
-        self.file = None
-        self.job = None
+        self.recorder = Recorder(ROOT / "runs", self.meta)
+        self.exp = None
         self.proposal = None
         self.last_frame = None
-        self.output = ROOT / "runs"
-        self.last_rx = 0
+        self.last_rx = 0.0
+        self.last_state = None
+        self.close_on_idle = False
+        self.start_pending = False
+        self.pending = {}
+        self.busy = set()
+        self.serial_no = 0
         self.setWindowTitle("PENS DriveLab")
-        self.resize(1150, 780)
+        self.resize(1280, 720)
+        self.setMinimumSize(1000, 600)
         root = QVBoxLayout(self)
-        top = QHBoxLayout()
-        root.addLayout(top)
-        top.addWidget(label("PENS DriveLab", "title"))
-        top.addStretch()
-        self.port = QComboBox()
-        self.port.setEditable(True)
-        self.port.addItems(
-            list(dict.fromkeys([p.device for p in comports()] + ["COM10"]))
-        )
-        top.addWidget(self.port)
-        self.button(top, "Hubungkan / putus", self.connect_port)
-        self.state = QLabel("Offline")
-        root.addWidget(self.state)
+        root.setContentsMargins(12, 10, 12, 0)
+        root.setSpacing(8)
+        root.addLayout(self.build_header())
         split = QSplitter()
+        split.addWidget(self.build_controls())
+        split.addWidget(self.build_tabs())
+        split.setStretchFactor(1, 1)
+        split.setSizes([340, 920])
         root.addWidget(split, 1)
-        left, box = panel()
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(left)
-        split.addWidget(scroll)
-        self.rpm = label("—", "rpm")
-        box.addWidget(self.rpm)
-        self.power = QLabel("RPM aktual")
-        box.addWidget(self.power)
-        f = QFormLayout()
-        box.addLayout(f)
-        self.mode = QComboBox()
-        self.mode.addItems(MODES)
-        self.direction = QComboBox()
-        self.direction.addItems(["Forward / CW", "Reverse / CCW"])
-        self.sp = number(0, 3500, 1000)
-        self.pwm = number(0, 100, 15, 1)
-        self.limit = number(0, 100, 15, 1)
-        self.limit.setToolTip("Batas awal yang sudah diuji 15%. Sesuaikan setelah G4.")
-        self.tf = number(20, 500, 60)
-        self.aw = QComboBox()
-        self.aw.addItems(["ON", "OFF"])
-        self.gains = [number(0, v, d, 4) for v, d in zip([10, 100, 5], [0.5, 0, 0])]
-        for name, field in zip(
-            [
-                "Mode",
-                "Arah",
-                "Setpoint (RPM)",
-                "PWM manual (%)",
-                "Batas duty (%)",
-                "Kp",
-                "Ki (1/s)",
-                "Kd (s)",
-            ],
-            [self.mode, self.direction, self.sp, self.pwm, self.limit, *self.gains],
-        ):
-            f.addRow(name, field)
-        f.addRow("Filter D (ms)", self.tf)
-        f.addRow("Anti-windup", self.aw)
-        self.button(box, "Terapkan kontrol", self.apply)
-        self.runbtn = self.button(box, "START", self.toggle_run)
-        self.runbtn.setObjectName("run")
-        self.runbtn.setProperty("running", False)
-        self.button(box, "Clear fault", lambda: self.cmd("CLEAR"))
-        self.recbtn = self.button(box, "Rekam CSV", self.toggle_record)
-        box.addStretch()
-        tabs = QTabWidget()
-        split.addWidget(tabs)
-        split.setSizes([335, 780])
-        live, graphs = panel()
-        tabs.addTab(live, "Live")
-        self.lines = []
-        for title, signals in [
-            ("Kecepatan (RPM)", [("PV", TEAL), ("Setpoint", "#ffcd75")]),
-            ("Duty (%)", [("PWM", "#8eb3f8")]),
-        ]:
-            chart = self.chart(title)
-            graphs.addWidget(chart)
-            chart.addLegend()
-            for name, color in signals:
-                self.lines.append(chart.plot(name=name, pen=pg.mkPen(color, width=2)))
-        exp, layout = panel()
-        tabs.addTab(exp, "Benchmark / Auto-Tune")
-        ef = QFormLayout()
-        layout.addLayout(ef)
-        self.base = number(0, 3499, 1000)
-        self.step = number(1, 3500, 2500)
-        self.ub = number(0, 99, 5, 1)
-        self.us = number(0.1, 100, 15, 1)
-        self.points = QLineEdit()
-        self.points.setPlaceholderText("Contoh 10, 25, 40 · isi setelah uji statis")
-        ef.addRow("Baseline ID tambahan (%)", self.points)
-        self.hold = number(3, 60, 6)
-        self.target = QComboBox()
-        self.target.addItems(["PI", "PID"])
-        self.preset = QComboBox()
-        self.preset.addItems(["Agresif", "Seimbang", "Konservatif"])
-        self.preset.setCurrentIndex(1)
-        for name, field in [
-            ("Benchmark baseline / step (RPM)", (self.base, self.step)),
-            ("ID atau OL baseline / step (%)", (self.ub, self.us)),
-            ("Durasi tiap fase ID (s)", (self.hold,)),
-            ("Auto-tune untuk", (self.target, self.preset)),
-        ]:
-            group = QHBoxLayout()
-            for w in field:
-                group.addWidget(w)
-            ef.addRow(name, group)
-        self.quant = QCheckBox("Prediksi dengan kuantisasi PWM dan encoder")
-        ef.addRow(self.quant)
-        buttons = QHBoxLayout()
-        layout.addLayout(buttons)
-        self.button(buttons, "Benchmark 3×", lambda: self.experiment("BENCH"))
-        self.button(buttons, "5 mode × 3", lambda: self.suite())
-        self.button(buttons, "Step ID + SIMC 3×", lambda: self.experiment("ID"))
-        self.button(buttons, "Terapkan usulan", self.accept)
-        self.compare = self.chart("Respons step (RPM)")
-        self.compare.addLegend()
-        layout.addWidget(self.compare)
-        self.table = QTableWidget(0, 7)
-        self.table.setMaximumHeight(125)
-        self.table.setHorizontalHeaderLabels(
-            [
-                "Mode",
-                "Rise (s)",
-                "OS (%)",
-                "Settling (s)",
-                "Error (RPM)",
-                "IAE",
-                "TV duty",
-            ]
-        )
-        layout.addWidget(self.table)
-        self.result = QPlainTextEdit()
-        self.result.setReadOnly(True)
-        self.result.setMaximumHeight(145)
-        layout.addWidget(self.result)
-        self.note = QLabel("Pilih Programming Port Arduino Due.")
+        self.note = label("Pilih port Programming Arduino Due lalu klik Hubungkan.", "status")
         self.note.setWordWrap(True)
         root.addWidget(self.note)
+        self.mode.currentIndexChanged.connect(self.refresh_enabled)
+        self.refresh_enabled()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(40)
 
+    # ------------------------------------------------------------ layout
+    def build_header(self):
+        top = QHBoxLayout()
+        top.addWidget(label("PENS DriveLab", "title"))
+        self.badge = label("OFFLINE", "badge")
+        top.addWidget(self.badge)
+        self.state = label("—", "sub")
+        top.addWidget(self.state)
+        top.addStretch()
+        self.port = QComboBox()
+        self.port.setEditable(True)
+        self.port.setMinimumWidth(110)
+        self.port.addItems(list(dict.fromkeys([p.device for p in comports()] + ["COM10"])))
+        self.port.setCurrentText("COM10")
+        self.port.setToolTip("Port Programming Arduino Due (115200 baud).")
+        top.addWidget(self.port)
+        self.connbtn = self.button(top, "Hubungkan", self.connect_port)
+        self.runbtn = self.button(top, "START", self.toggle_run, flash=False)
+        self.runbtn.setObjectName("run")
+        self.runbtn.setProperty("running", False)
+        self.runbtn.setToolTip("START mengirim parameter lalu menyalakan motor. STOP selalu aktif.")
+        self.set_badge("OFFLINE", None)
+        return top
+
+    def build_controls(self):
+        body = QWidget()
+        box = QVBoxLayout(body)
+        box.setContentsMargins(4, 4, 8, 4)
+        box.setSpacing(6)
+        self.rpm = label("—", "rpm")
+        box.addWidget(self.rpm)
+        self.power = label("PWM — · V — · I —", "sub")
+        box.addWidget(self.power)
+
+        self.mode = combo(MODES, "OL: duty manual. P/PI/PD/PID: loop tertutup ke setpoint RPM.")
+        self.direction = combo(["Forward / CW", "Reverse / CCW"],
+                               "Arah putar. Saat berjalan, ganti arah memicu ramp turun dulu.")
+        self.sp = number(0, 3500, 450, tip="Target kecepatan untuk mode loop tertutup.")
+        self.pwm = number(0, 100, 10, 1, "Duty tetap untuk mode OL.")
+        self.group(box, "Gerak", [("Mode", self.mode), ("Arah", self.direction),
+                                  ("Setpoint (RPM)", self.sp), ("PWM manual (%)", self.pwm)])
+
+        self.limit = number(0, 100, 15, 1,
+                            "Duty maksimum untuk semua mode. Batas teruji 15%; naikkan hanya dengan data arus motor.")
+        self.group(box, "Batas", [("Batas duty (%)", self.limit)])
+
+        tips = ("Penguatan proporsional terhadap error (satuan duty per RPM/40).",
+                "Penguatan integral: menghapus error tetap. Satuan 1/s.",
+                "Penguatan derivatif pada PV, meredam lonjakan. Satuan s.")
+        self.gains = [number(0, hi, d, 4, tip) for hi, d, tip in zip((10, 100, 5), (0.5, 0, 0), tips)]
+        self.tf = number(20, 500, 60, tip="Konstanta filter derivatif. Lebih besar = lebih halus.")
+        self.aw = combo(["ON", "OFF"], "Anti-windup: integral berhenti bertambah saat duty jenuh.")
+        self.group(box, "Kontroler", [("Kp", self.gains[0]), ("Ki (1/s)", self.gains[1]),
+                                      ("Kd (s)", self.gains[2]), ("Filter D (ms)", self.tf),
+                                      ("Anti-windup", self.aw)])
+
+        box.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(body)
+        # Tombol aksi di luar area gulir supaya selalu terlihat di layar 768 px.
+        column = QWidget()
+        outer = QVBoxLayout(column)
+        outer.setContentsMargins(0, 0, 0, 4)
+        outer.setSpacing(6)
+        outer.addWidget(scroll, 1)
+        self.applybtn = self.button(outer, "Terapkan kontrol", self.apply)
+        self.applybtn.setToolTip("Kirim mode, arah, setpoint, gain, dan batas ke firmware.")
+        row = QHBoxLayout()
+        outer.addLayout(row)
+        self.clearbtn = self.button(row, "Clear fault", self.clear_fault)
+        self.clearbtn.setToolTip("Hapus fault. Hanya diterima saat motor berhenti dan penyebabnya hilang.")
+        self.recbtn = self.button(row, "Rekam CSV", self.toggle_record)
+        self.recbtn.setToolTip("Rekam telemetri ke folder runs (CSV + JSON).")
+        column.setMinimumWidth(320)
+        return column
+
+    def group(self, parent, title, rows):
+        box = QGroupBox(title)
+        form = QFormLayout(box)
+        form.setVerticalSpacing(3)
+        form.setContentsMargins(8, 4, 8, 4)
+        for name, field in rows:
+            form.addRow(name, field)
+        parent.addWidget(box)
+        return box
+
     def chart(self, title):
-        c = pg.PlotWidget(background="#111c20")
+        c = pg.PlotWidget(background=style.PLOT_BG)
         c.setLabel("left", title)
         c.setLabel("bottom", "Waktu MCU (s)")
-        c.showGrid(x=True, y=True, alpha=0.16)
+        c.showGrid(x=True, y=True, alpha=0.15)
+        c.setClipToView(True)
+        c.setDownsampling(auto=True, mode="peak")
+        c.addLegend(offset=(10, 5))
         return c
 
-    def button(self, layout, title, callback):
+    def build_tabs(self):
+        tabs = QTabWidget()
+        live = QWidget()
+        graphs = QVBoxLayout(live)
+        self.lines = []
+        for title, signals in [("Kecepatan (RPM)", [("PV", style.ACCENT), ("Setpoint", style.WARN)]),
+                               ("Duty (%)", [("PWM", "#8eb3f8")])]:
+            chart = self.chart(title)
+            graphs.addWidget(chart)
+            for name, color in signals:
+                self.lines.append(chart.plot(name=name, pen=pg.mkPen(color, width=2)))
+        tabs.addTab(live, "Live")
+
+        exp = QWidget()
+        layout = QVBoxLayout(exp)
+        layout.setSpacing(6)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(5)
+        layout.addLayout(grid)
+        self.base = number(0, 3499, 200, tip="Setpoint awal benchmark (fase 1, 6 s).")
+        self.step = number(1, 3500, 450, tip="Setpoint step benchmark (fase 2, 12 s). Harus ≤ batas duty × 40 RPM.")
+        self.ub = number(0, 99, 5, 1, "Duty awal untuk Step ID dan benchmark OL.")
+        self.us = number(0.1, 100, 15, 1, "Duty step untuk Step ID dan benchmark OL.")
+        self.points = QLineEdit()
+        self.points.setPlaceholderText("Contoh 8, 12 · isi setelah uji statis")
+        self.points.setToolTip("Titik operasi tambahan untuk Step ID, duty awal dalam %, dipisah koma.")
+        self.hold = number(3, 60, 6, tip="Lama tiap fase Step ID. Minimal 5 × konstanta waktu motor.")
+        self.target = combo(["PI", "PID"], "Kontroler yang dihitung gain-nya oleh SIMC.")
+        self.preset = combo(["Agresif", "Seimbang", "Konservatif"],
+                            "Preset τc (respons loop tertutup yang diminta): τc = 1, 2, atau 4 × θe.")
+        self.preset.setCurrentIndex(1)
+        rows = [("Benchmark baseline / step (RPM)", (self.base, self.step)),
+                ("OL atau ID baseline / step (%)", (self.ub, self.us)),
+                ("Baseline ID tambahan (%)", (self.points,)),
+                ("Durasi tiap fase ID (s)", (self.hold,)),
+                ("Auto-tune untuk", (self.target, self.preset))]
+        for r, (name, fields) in enumerate(rows):
+            grid.addWidget(QLabel(name), r, 0)
+            for c, w in enumerate(fields):
+                grid.addWidget(w, r, 1 + c, 1, 2 if len(fields) == 1 else 1)
+        self.quant = QCheckBox("Prediksi dengan kuantisasi PWM dan encoder")
+        self.quant.setToolTip("Prediksi SIMC memperhitungkan resolusi PWM 8 bit dan encoder 3,75 RPM.")
+        grid.addWidget(self.quant, len(rows), 0, 1, 3)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        self.benchbtn = self.button(buttons, "Benchmark 3×", lambda: self.experiment("BENCH"))
+        self.benchbtn.setToolTip("Tiga ulangan step setpoint pada mode terpilih.")
+        self.suitebtn = self.button(buttons, "5 mode × 3", self.suite)
+        self.suitebtn.setToolTip("Benchmark kelima mode dalam urutan acak, gain sama dari panel.")
+        self.idbtn = self.button(buttons, "Step ID + SIMC 3×", lambda: self.experiment("ID"))
+        self.idbtn.setToolTip("Step duty open-loop, fit model FOPDT, lalu hitung usulan gain SIMC.")
+        self.acceptbtn = self.button(buttons, "Terapkan usulan", self.accept)
+        self.acceptbtn.setToolTip("Kirim gain usulan SIMC ke firmware setelah konfirmasi. Tidak menyalakan motor.")
+        self.compare = self.chart("Respons step (RPM)")
+        results = QSplitter(Qt.Vertical)
+        results.addWidget(self.compare)
+        layout.addWidget(results, 1)
+        self.table = QTableWidget(0, len(TABLE))
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for i, (title, _, tip) in enumerate(TABLE):
+            item = QTableWidgetItem(title)
+            item.setToolTip(tip)
+            self.table.setHorizontalHeaderItem(i, item)
+        results.addWidget(self.table)
+        self.result = QPlainTextEdit()
+        self.result.setReadOnly(True)
+        self.result.setPlaceholderText("Ringkasan hasil eksperimen muncul di sini.")
+        results.addWidget(self.result)
+        results.setStretchFactor(0, 3)
+        results.setStretchFactor(1, 2)
+        results.setStretchFactor(2, 1)
+        tabs.addTab(exp, "Eksperimen")
+        self.tabs = tabs
+        return tabs
+
+    def button(self, layout, title, callback, flash=True):
         b = QPushButton(title)
         layout.addWidget(b)
 
@@ -258,128 +320,37 @@ class Dashboard(QWidget):
             try:
                 callback()
             except Exception as exc:
-                self.note.setText(str(exc))
+                self.notify(str(exc), "error")
 
-        flash = QVariantAnimation(b, startValue=QColor("#4edcc4"), endValue=QColor("#21413e"), duration=350)
-
-        def paint(color):
-            b.setStyleSheet(f"background:{color.name()};color:#10181d;")
-
-        flash.valueChanged.connect(paint)
-        flash.finished.connect(lambda: b.setStyleSheet(""))
-        b.pressed.connect(flash.stop)
-        b.clicked.connect(flash.start)
+        if flash:
+            anim = QVariantAnimation(b, startValue=QColor(style.ACCENT), endValue=QColor("#1f3a37"),
+                                     duration=220)
+            anim.valueChanged.connect(lambda c: b.setStyleSheet(f"background:{c.name()};"))
+            anim.finished.connect(lambda: b.setStyleSheet(""))
+            b.clicked.connect(anim.start)
         b.clicked.connect(invoke)
         return b
 
-    def cmd(self, *args):
-        if not self.link or not self.link.alive:
-            raise ValueError("Hubungkan Arduino Due.")
-        code, detail = self.link.command(*args)
-        if code:
-            raise ValueError(f"{args[0]} ditolak ({code}) {detail}")
+    # ------------------------------------------------------------ umpan balik
+    def notify(self, text, level="info"):
+        self.note.setText(text)
+        self.note.setProperty("level", level)
+        self.note.style().unpolish(self.note)
+        self.note.style().polish(self.note)
 
-    def connect_port(self):
-        if self.link:
-            self.disconnect()
-            return
-        port = self.port.currentText().strip()
-        if not port or port.startswith("exec:"):
-            raise ValueError("Pilih port serial fisik.")
-        self.attach(open_port(port))
+    def set_badge(self, text, st):
+        self.badge.setText(text)
+        self.badge.setStyleSheet(f"background:{style.STATE_COLORS[st]};")
 
-    def attach(self, port):
-        self.link = Link(port)
-        try:
-            calfile = ROOT / "calibration.json"
-            calibration = json.loads(calfile.read_text()) if calfile.exists() else {}
-            self.link.connect(cal=calibration)
-            self.calibration = calibration
-            self.cmd("GET", "STATUS")
-            deadline = time.monotonic() + 1
-            while (
-                not self.link.status or not self.link.ident
-            ) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            if not self.link.ident or self.link.ident[:3] != ["PDL", "1", "D2.0"]:
-                raise ValueError("Upload firmware DriveLab D2.0.")
-            status = self.link.status
-            if not status:
-                raise ValueError("Status firmware belum diterima.")
-            for field, key in zip(self.gains, ("kp", "ki", "kd")):
-                field.setValue(float(status[key]))
-            self.mode.setCurrentIndex(int(status["md"]))
-            self.direction.setCurrentIndex(int(status["dr"]))
-            self.tf.setValue(float(status["tf_ms"]))
-            self.aw.setCurrentIndex(0 if int(status["aw"]) else 1)
-            while not self.link.fq.empty():
-                self.link.fq.get_nowait()
-            self.clock = Timeline()
-            self.trace.clear()
-            self.last_frame = None
-            self.last_rx = time.monotonic()
-            self.state.setText("Terhubung")
-            self.note.setText("Siap menerima telemetri.")
-        except Exception:
-            self.disconnect()
-            raise
-
-    def disconnect(self):
-        self.job = None
-        self.proposal = None
-        try:
-            if self.link and self.link.alive:
-                self.cmd("BYE")
-        except (OSError, TimeoutError):
-            pass
-        finally:
-            if self.link:
-                self.link.close()
-            self.link = None
-            self.end_record()
-            self.last_frame = None
-            self.trace.clear()
-            self.state.setText("Offline")
-            self.set_running(False)
-            self.rpm.setText("—")
-            for line in self.lines:
-                line.setData([], [])
-
-    def idle(self):
-        if (
-            not self.last_frame
-            or self.last_frame.st != 0
-            or abs(self.last_frame.rpm10) >= 300
-        ):
-            raise ValueError("Tunggu IDLE dan poros berhenti.")
-        if self.job:
-            raise ValueError("Eksperimen sedang berjalan.")
-
-    def apply(self):
-        if self.job:
-            raise ValueError("Parameter terkunci selama eksperimen.")
-        idle = self.last_frame and self.last_frame.st == 0
-        mode = self.mode.currentIndex()
-        if not mode and self.pwm.value() > self.limit.value():
-            raise ValueError("PWM melebihi batas duty.")
-        if idle:
-            self.cmd("CAL", "UMAX", round(self.limit.value() * 10))
-        self.cmd("GAINS", *[f"{g.value():.4f}" for g in self.gains])
-        self.cmd("TF", int(self.tf.value()))
-        self.cmd("AW", int(self.aw.currentIndex() == 0))
-        self.cmd("SP", int(self.sp.value()))
-        self.cmd("MODE", mode)
-        self.cmd("DIR", self.direction.currentIndex())
-        if not mode:
-            self.cmd("PWM", round(self.pwm.value() * 10))
-        self.note.setText("Parameter diterima firmware.")
-
-    def toggle_run(self):
-        f = self.last_frame
-        if f is not None and f.st in (1, 2, 3):
-            self.stop()
-        else:
-            self.start()
+    def set_busy(self, button, busy):
+        if busy:
+            self.busy.add(button)
+            button.setProperty("idle_text", button.text())
+            button.setText(button.text() + " …")
+        elif button in self.busy:
+            self.busy.discard(button)
+            button.setText(button.property("idle_text"))
+        self.refresh_enabled()
 
     def set_running(self, running):
         if bool(self.runbtn.property("running")) == running:
@@ -389,371 +360,467 @@ class Dashboard(QWidget):
         self.runbtn.style().unpolish(self.runbtn)
         self.runbtn.style().polish(self.runbtn)
 
+    def refresh_enabled(self):
+        connected = self.link is not None
+        locked = self.exp is not None
+        m = self.mode.currentIndex()
+        rules = [(self.sp, m != 0), (self.pwm, m == 0), (self.gains[0], m != 0),
+                 (self.gains[1], m in (2, 4)), (self.gains[2], m in (3, 4)),
+                 (self.tf, m in (3, 4)), (self.aw, m in (2, 4))]
+        for widget, applies in rules:
+            widget.setEnabled(applies and not locked)
+        for widget in (self.mode, self.direction, self.limit, self.base, self.step, self.ub,
+                       self.us, self.points, self.hold, self.target, self.preset):
+            widget.setEnabled(not locked)
+        for b, ok in ((self.applybtn, connected and not locked), (self.clearbtn, connected),
+                      (self.recbtn, connected and not locked), (self.benchbtn, connected and not locked),
+                      (self.suitebtn, connected and not locked), (self.idbtn, connected and not locked),
+                      (self.acceptbtn, connected and not locked and self.proposal is not None),
+                      (self.connbtn, True), (self.runbtn, connected)):
+            b.setEnabled(ok and b not in self.busy)
+        if self.connbtn not in self.busy:
+            self.connbtn.setText("Putuskan" if connected else "Hubungkan")
+        self.recbtn.setText("● Selesai merekam" if self.recorder.active and not locked else "Rekam CSV")
+        self.port.setEnabled(not connected and not self.connecting)
+
+    # ------------------------------------------------------------ perintah
+    def require_link(self):
+        if not self.link:
+            raise ValueError("Hubungkan Arduino Due.")
+
+    def send(self, name, commands, button=None, on_ok=None, on_fail=None):
+        self.serial_no += 1
+        tag = f"{name}#{self.serial_no}"
+        self.pending[tag] = (button, on_ok, on_fail)
+        if button:
+            self.set_busy(button, True)
+        self.worker.submit(tag, commands)
+        return tag
+
+    def on_done(self, tag, ok, message):
+        button, on_ok, on_fail = self.pending.pop(tag, (None, None, None))
+        if button:
+            self.set_busy(button, False)
+        if ok:
+            if on_ok:
+                on_ok()
+        elif on_fail:
+            on_fail(message)
+        else:
+            self.notify(message, "error")
+
+    def connect_port(self):
+        if self.link or self.connecting:
+            self.disconnect()
+            return
+        port = self.port.currentText().strip()
+        if not port or port.startswith("exec:"):
+            raise ValueError("Pilih port serial fisik.")
+        self.attach(lambda: open_port(port))
+
+    def attach(self, opener):
+        calfile = ROOT / "calibration.json"
+        try:
+            calibration = json.loads(calfile.read_text()) if calfile.exists() else {}
+        except ValueError as exc:
+            raise ValueError(f"calibration.json tidak valid: {exc}")
+        self.connecting = True
+        self.set_busy(self.connbtn, True)
+        self.notify("Menghubungkan… Due reset saat port dibuka, tunggu beberapa detik.")
+        self.worker.open(opener, calibration)
+
+    def on_link_up(self, info):
+        self.connecting = False
+        self.set_busy(self.connbtn, False)
+        self.link = self.worker.link
+        self.calibration = info["calibration"]
+        status = info["status"]
+        for field, key in zip(self.gains, ("kp", "ki", "kd")):
+            field.setValue(float(status[key]))
+        self.mode.setCurrentIndex(int(status["md"]))
+        self.direction.setCurrentIndex(int(status["dr"]))
+        self.tf.setValue(float(status["tf_ms"]))
+        self.aw.setCurrentIndex(0 if int(status["aw"]) else 1)
+        self.clock = Timeline()
+        self.trace.clear()
+        self.last_frame = None
+        self.last_state = None
+        self.last_rx = time.monotonic()
+        self.refresh_enabled()
+        self.notify("Terhubung. Siap menerima telemetri.", "ok")
+
+    def disconnect(self, reason=""):
+        self.exp = None
+        self.proposal = None
+        self.link = None
+        self.start_pending = False
+        self.close_on_idle = False
+        self.recorder.close()
+        self.worker.close(reason)
+        self.refresh_enabled()
+
+    def on_link_down(self, reason):
+        if self.connecting:
+            self.set_busy(self.connbtn, False)
+        self.connecting = False
+        self.link = None
+        self.exp = None
+        self.proposal = None
+        self.start_pending = False
+        self.close_on_idle = False
+        self.recorder.close()
+        self.last_frame = None
+        self.last_state = None
+        self.trace.clear()
+        for line in self.lines:
+            line.setData([], [])
+        self.rpm.setText("—")
+        self.power.setText("PWM — · V — · I —")
+        self.state.setText("—")
+        self.set_badge("OFFLINE", None)
+        self.set_running(False)
+        self.refresh_enabled()
+        self.notify(reason or "Koneksi ditutup.", "error" if reason else "info")
+
+    def idle(self):
+        f = self.last_frame
+        if not f or f.st != 0 or abs(f.rpm10) >= 300:
+            raise ValueError("Tunggu IDLE dan poros berhenti.")
+        if self.exp:
+            raise ValueError("Eksperimen sedang berjalan.")
+
+    def control_commands(self):
+        if self.exp:
+            raise ValueError("Parameter terkunci selama eksperimen.")
+        idle = self.last_frame is not None and self.last_frame.st == 0
+        mode = self.mode.currentIndex()
+        if not mode and self.pwm.value() > self.limit.value():
+            raise ValueError("PWM melebihi batas duty.")
+        cmds = [("CAL", "UMAX", round(self.limit.value() * 10))] if idle else []
+        cmds += [("GAINS", *[f"{g.value():.4f}" for g in self.gains]),
+                 ("TF", int(self.tf.value())), ("AW", int(self.aw.currentIndex() == 0)),
+                 ("SP", int(self.sp.value())), ("MODE", mode), ("DIR", self.direction.currentIndex())]
+        if not mode:
+            cmds.append(("PWM", round(self.pwm.value() * 10)))
+        return cmds
+
+    def apply(self):
+        self.require_link()
+        self.send("apply", self.control_commands(), self.applybtn,
+                  lambda: self.notify("Parameter diterima firmware.", "ok"))
+
+    def toggle_run(self):
+        f = self.last_frame
+        if self.exp or self.start_pending or (f is not None and f.st in (1, 2, 3)):
+            self.stop()
+        else:
+            self.start()
+
     def start(self):
+        self.require_link()
         self.idle()
-        self.apply()
-        self.cmd("START")
+        cmds = self.control_commands() + [("START",)]
+        self.start_pending = True
+        self.set_running(True)
+
+        def finished(message=None):
+            self.start_pending = False
+            if message is not None:
+                self.notify(message, "error")
+            else:
+                self.notify("START diterima.", "ok")
+
+        self.send("start", cmds, None, finished, finished)
+        self.notify("Mengirim parameter dan START…")
 
     def stop(self):
-        active_test = bool(self.job)
-        self.job = None
-        try:
-            self.cmd("STOP")
-        except Exception:
-            self.disconnect()
-            raise
-        self.close_on_idle = active_test
-        self.note.setText("STOP diterima. Pantau IDLE dan RPM.")
+        self.require_link()
+        self.close_on_idle = self.exp is not None
+        self.exp = None
+        self.start_pending = False
+        self.serial_no += 1
+        tag = f"stop#{self.serial_no}"
+        self.pending[tag] = (None, lambda: self.notify("STOP diterima. Pantau IDLE dan RPM.", "ok"),
+                             lambda m: self.notify(m, "error"))
+        self.worker.stop(tag)
+        self.notify("STOP dikirim…", "warn")
+        self.refresh_enabled()
 
-    def record(self, kind, extra=None):
-        self.output.mkdir(exist_ok=True, parents=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        self.path = self.output / f"{stamp}_{kind}.csv"
-        meta = dict(
-            source="fixture" if hasattr(self.link.port, "p") else "hardware",
-            started_at=stamp,
-            test_type=kind,
-            firmware=self.link.ident,
-            status=self.link.status,
+    def abort_job(self, message):
+        self.exp = None
+        self.proposal = None
+        if self.link:
+            self.serial_no += 1
+            tag = f"abort#{self.serial_no}"
+            self.pending[tag] = (None, None, lambda m: self.notify(m, "error"))
+            self.worker.stop(tag, "ABORT")
+        self.recorder.close()
+        self.notify(message, "error")
+        self.refresh_enabled()
+
+    def clear_fault(self):
+        self.require_link()
+        self.send("clear", [("CLEAR",)], self.clearbtn, lambda: self.notify("Fault dibersihkan.", "ok"))
+
+    # ------------------------------------------------------------ rekaman
+    @property
+    def output(self):
+        return self.recorder.folder
+
+    @output.setter
+    def output(self, folder):
+        self.recorder.folder = folder
+
+    @property
+    def path(self):
+        return self.recorder.path
+
+    @property
+    def job(self):
+        return self.exp
+
+    def meta(self):
+        link = self.link
+        return dict(
+            source="fixture" if link and hasattr(link.port, "p") else "hardware",
+            firmware=link.ident if link else None,
+            status=dict(link.status) if link else {},
             calibration=self.calibration,
-            protocol=extra or {},
             session=self.clock.session,
         )
-        self.path.with_suffix(".json").write_text(json.dumps(meta, indent=2))
-        self.file = self.path.open("x", newline="")
-        self.writer = csv.writer(self.file)
-        self.writer.writerow(COLUMNS + ["session"])
-        self.recbtn.setText("Selesai merekam")
-
-    def end_record(self):
-        self.close_on_idle = False
-        if self.file:
-            self.file.close()
-            self.file = None
-        self.recbtn.setText("Rekam CSV")
 
     def toggle_record(self):
-        if self.job:
+        if self.exp:
             raise ValueError("Eksperimen merekam otomatis.")
-        if self.file:
-            self.end_record()
-        elif self.link:
-            self.record("manual")
+        if self.recorder.active:
+            self.recorder.close()
+            self.notify(f"Rekaman disimpan: runs/{self.recorder.path.name}", "ok")
+        else:
+            self.require_link()
+            self.recorder.open("manual")
+            self.notify(f"Merekam ke runs/{self.recorder.path.name}", "ok")
+        self.refresh_enabled()
 
+    # ------------------------------------------------------------ eksperimen
     def suite(self):
         modes = list(range(5))
         random.shuffle(modes)
         self.experiment("BENCH", modes)
 
     def experiment(self, kind, modes=None):
+        self.require_link()
         self.idle()
-        if self.file:
+        if self.recorder.active:
             raise ValueError("Selesaikan rekaman manual dahulu.")
         mode = 0 if kind == "ID" else (modes[0] if modes else self.mode.currentIndex())
-        ub, us = self.ub.value(), self.us.value()
+        ub, us, limit = self.ub.value(), self.us.value(), self.limit.value()
         bases = [ub]
         if kind == "ID" and self.points.text().strip():
-            bases += list(
-                dict.fromkeys(
-                    float(x.strip())
-                    for x in self.points.text().split(",")
-                    if float(x.strip()) != ub
-                )
-            )
-        if any(not (0 <= x < x + us - ub <= self.limit.value()) for x in bases) and (
-            kind == "ID" or modes
-        ):
+            try:
+                extra = [float(x.strip()) for x in self.points.text().split(",")]
+            except ValueError:
+                raise ValueError("Baseline ID tambahan harus angka dipisah koma, misalnya 8, 12.")
+            bases += list(dict.fromkeys(x for x in extra if x != ub))
+        if any(not (0 <= x < x + us - ub <= limit) for x in bases) and (kind == "ID" or modes):
             raise ValueError("Rentang PWM melewati batas duty")
-        if not mode and not (ub < us <= self.limit.value()):
+        if not mode and not (ub < us <= limit):
             raise ValueError("Periksa baseline, step PWM, dan batas duty.")
-        if self.step.value() <= self.base.value():
+        base, step = int(self.base.value()), int(self.step.value())
+        if step <= base:
             raise ValueError("RPM step harus lebih tinggi dari baseline.")
-        self.cmd("CAL", "UMAX", round(self.limit.value() * 10))
-        self.cmd("DIR", 0 if kind == "BENCH" else self.direction.currentIndex())
-        self.cmd("MODE", mode)
-        self.cmd("TF", int(self.tf.value()))
-        self.cmd("AW", int(self.aw.currentIndex() == 0))
+        warning = ""
+        if kind == "BENCH" and (any(modes) if modes else mode):
+            cap = bench_cap(limit)
+            if step > cap:
+                raise ValueError(f"Target step {step} RPM melebihi perkiraan maksimum {cap:.0f} RPM "
+                                 f"(batas duty {limit:g}% × 40 RPM/%). Turunkan target.")
+            if step > 0.9 * cap:
+                warning = (f"Peringatan: target {step} RPM dekat batas {cap:.0f} RPM; "
+                           "kontroler mungkin jenuh.")
+        setup = [("CAL", "UMAX", round(limit * 10)),
+                 ("DIR", 0 if kind == "BENCH" else self.direction.currentIndex()),
+                 ("MODE", mode), ("TF", int(self.tf.value())), ("AW", int(self.aw.currentIndex() == 0))]
         if kind == "BENCH":
-            self.cmd("GAINS", *[f"{g.value():.4f}" for g in self.gains])
+            setup.append(("GAINS", *[f"{g.value():.4f}" for g in self.gains]))
         self.proposal = None
-        self.job = dict(
-            kind=kind,
-            mode=mode,
-            base=int(self.base.value()),
-            step=int(self.step.value()),
-            ub=round(ub * 10),
-            us=round(us * 10),
-            hold=int(self.hold.value()),
-            runs=[],
-            phase=0,
-            rows=[],
-            origin=None,
-            pid=self.target.currentIndex(),
-            factor=(1, 2, 4)[self.preset.currentIndex()],
-            tf=self.tf.value() / 1000,
-            aw=self.aw.currentIndex() == 0,
-            limit=self.limit.value(),
-            results=[],
-            modes=modes[1:] if modes else [],
-            bases=bases[1:],
-            models=[],
-            amp=round((us - ub) * 10),
+        self.exp = Experiment(
+            kind, self.send_experiment, self.recorder, mode=mode, base=base, step=step,
+            ub=round(ub * 10), us=round(us * 10), hold=int(self.hold.value()),
+            pid=self.target.currentIndex(), factor=(1, 2, 4)[self.preset.currentIndex()],
+            tf=self.tf.value() / 1000, aw=self.aw.currentIndex() == 0, limit=limit,
+            modes=modes[1:] if modes else [], bases=bases[1:], amp=round((us - ub) * 10),
+            quantize=self.quant.isChecked,
         )
-        try:
-            self.begin_trial()
-        except Exception:
-            self.abort_job()
-            raise
+        self.send_experiment(setup)
+        self.exp.begin_trial()
+        self.drain(self.exp)
+        if warning:
+            self.notify(warning, "warn")
+        self.refresh_enabled()
 
-    def begin_trial(self):
-        j = self.job
-        self.cmd("SP", j["base"])
-        if not j["mode"]:
-            self.cmd("PWM", j["ub"])
-        self.record(
-            j["kind"],
-            {
-                k: v
-                for k, v in j.items()
-                if k not in ("rows", "runs", "results", "models")
-            },
-        )
-        self.cmd("TEST", "BEGIN", j["kind"])
-        j.update(phase=1, rows=[], origin=None)
-        self.note.setText(f"{j['kind']} · ulangan {len(j['runs']) + 1}/3")
+    def send_experiment(self, commands):
+        self.send("exp", commands, on_fail=self.experiment_failed)
 
-    def advance(self, row):
-        j = self.job
-        if row[2] == 4:
-            raise ValueError("FAULT saat eksperimen.")
-        if j["phase"] == 0:
-            if row[2] == 0 and abs(row[6]) < 300:
-                if len(j["runs"]) == 3:
-                    self.finish()
-                else:
-                    self.begin_trial()
-            return
-        phase = (row[12] >> 6) & 3
-        if not phase:
-            if j["origin"] is not None:
-                raise ValueError("Eksperimen dihentikan di firmware.")
-            return
-        j["rows"].append(row)
-        if phase != j["phase"]:
-            return
-        if j["origin"] is None:
-            if phase != 1 and not row[12] & 256:
-                return
-            j["origin"] = self.clock.elapsed
-        duration = j["hold"] if j["kind"] == "ID" else (6 if phase == 1 else 12)
-        if self.clock.elapsed - j["origin"] < duration * 1e6:
-            return
-        if phase == 1 or (phase == 2 and j["kind"] == "ID"):
-            following = phase + 1
-            self.cmd("TEST", "PHASE", following)
-            if j["mode"]:
-                self.cmd("SP", j["step"] if following == 2 else j["base"])
-            else:
-                self.cmd("PWM", j["us"] if following == 2 else j["ub"])
-            j.update(phase=following, origin=None)
-        else:
-            self.cmd("TEST", "END")
-            self.end_record()
-            j["runs"].append(j["rows"])
-            j.update(phase=0, origin=None)
-            if j["kind"] == "BENCH":
-                m = metrics(j["rows"], j["step"], j["base"])
-                j["results"].append(m)
-                self.add_row(f"{MODES[j['mode']]} #{len(j['runs'])}", [m])
-                t, a, _ = segments(j["rows"], 2)
-                self.compare.plot(
-                    t,
-                    a[:, 7] / 10,
-                    pen=pg.intColor(j["mode"], 5),
-                    name=f"{MODES[j['mode']]} #{len(j['runs'])}",
-                )
-                self.path.with_suffix(".metrics.json").write_text(
-                    json.dumps(
-                        {k: float(v) if np.isfinite(v) else None for k, v in m.items()},
-                        indent=2,
-                    )
-                )
+    def experiment_failed(self, message):
+        if self.exp:
+            self.abort_job(message)
 
-    def add_row(self, name, results):
+    def drain(self, exp):
+        events, exp.out = exp.out, []
+        for kind, *args in events:
+            if kind == "note":
+                self.notify(args[0])
+            elif kind == "repetition":
+                name, mode, step, results, t, y = args
+                self.compare.plot(t, y, pen=pg.intColor(mode, 5), name=name)
+                self.add_row(name, mode, step, results)
+            elif kind == "summary":
+                self.add_row(*args)
+            elif kind == "text":
+                self.result.appendPlainText(args[0])
+            elif kind == "prediction":
+                self.compare.plot(*args, pen=pg.mkPen(style.WARN, style=Qt.DashLine), name="Prediksi SIMC")
+            elif kind == "proposal":
+                self.proposal = tuple(args)
+            elif kind == "done":
+                if self.exp is exp:
+                    self.exp = None
+                self.notify(args[0], "ok")
+        self.refresh_enabled()
+
+    def add_row(self, name, mode, step, results):
         idx = self.table.rowCount()
         self.table.insertRow(idx)
         self.table.setItem(idx, 0, QTableWidgetItem(name))
-        for col, key in enumerate(
-            ("rise_s", "OS_pct", "settle_s", "error_rpm", "IAE", "TV_pct"), 1
-        ):
-            vals = np.asarray([r[key] for r in results], dtype=float)
-            if not np.all(np.isfinite(vals)):
-                text = "N/A"
-            elif len(vals) == 1:
-                text = f"{vals[0]:.3g}"
+        for col, (_, key, _) in enumerate(TABLE[1:], 1):
+            item = QTableWidgetItem()
+            if not mode and key in NOT_FOR_OL:
+                item.setText("—")
+                item.setToolTip(OL_NA)
             else:
-                text = f"{vals.mean():.3g} ± {vals.std(ddof=1):.2g}"
-            self.table.setItem(idx, col, QTableWidgetItem(text))
+                if key == "rpm_final":
+                    vals = np.asarray([step - r["error_rpm"] for r in results], dtype=float)
+                else:
+                    vals = np.asarray([r[key] for r in results], dtype=float)
+                if not np.all(np.isfinite(vals)):
+                    item.setText("N/A")
+                elif len(vals) == 1:
+                    item.setText(f"{vals[0]:.3g}")
+                else:
+                    item.setText(f"{vals.mean():.3g} ± {vals.std(ddof=1):.2g}")
+            self.table.setItem(idx, col, item)
         self.table.scrollToBottom()
 
-    def finish(self):
-        j = self.job
-        self.job = None
-        if j["kind"] == "ID":
-            model, g, r2 = tune(j["runs"], j["pid"], j["factor"])
-            meanrpm = np.mean(
-                [np.mean(segments(run, 2)[2][:, 7]) / 10 for run in j["runs"]]
-            )
-            j["models"].append(
-                (meanrpm, model, g, r2, meanrpm / 40 - model[0] * j["ub"] / 10)
-            )
-            self.result.appendPlainText(
-                f"ID @ {meanrpm:.0f} RPM · K={model[0]:.3g}, τ={model[1]:.3g}, θ={model[2]:.3g}, R²={r2:.3f}"
-            )
-            if j["bases"]:
-                j["ub"] = round(10 * j["bases"].pop(0))
-                j["us"] = j["ub"] + j["amp"]
-                j["runs"] = []
-                self.job = j
-                self.begin_trial()
-                return
-            _, model, g, r2, offset = min(
-                j["models"], key=lambda item: abs(item[0] - 2000)
-            )
-            t, y = predict(
-                model,
-                g,
-                j["base"],
-                j["step"],
-                j["limit"],
-                tf=j["tf"],
-                aw=j["aw"],
-                offset=offset,
-                quantize=self.quant.isChecked(),
-            )
-            self.compare.plot(
-                t, y, pen=pg.mkPen("#ffc86c", style=Qt.DashLine), name="Prediksi SIMC"
-            )
-            outside = np.flatnonzero(
-                abs(y - j["step"]) > 0.02 * (j["step"] - j["base"])
-            )
-            settling = (
-                f"{t[outside[-1] + 1]:.2f} s"
-                if len(outside) and outside[-1] + 1 < len(t)
-                else ("0 s" if not len(outside) else ">12 s")
-            )
-            os = 100 * max(0, y.max() - j["step"]) / (j["step"] - j["base"])
-            self.proposal = (g, 4 if j["pid"] else 2)
-            self.result.appendPlainText(
-                f"K, τ, θ = {np.round(model, 4)} · R² min {r2:.4f}\nKp, Ki, Kd = {np.round(g, 4)}\nPrediksi OS {os:.1f}%, settling {settling}"
-            )
-        else:
-            self.result.appendPlainText(MODES[j["mode"]] + " · rerata ± SD (3 ulangan)")
-            for key in j["results"][0]:
-                vals = np.asarray([m[key] for m in j["results"]])
-                vals = vals[np.isfinite(vals)]
-                self.result.appendPlainText(
-                    f"{key}  {vals.mean():.3g} ± {vals.std(ddof=1):.2g}"
-                    if len(vals) > 1
-                    else f"{key}  N/A"
-                )
-            self.add_row(f"{MODES[j['mode']]} rerata", j["results"])
-            if j["modes"]:
-                j["mode"] = j["modes"].pop(0)
-                self.cmd("MODE", j["mode"])
-                j["runs"] = []
-                j["results"] = []
-                self.job = j
-                self.begin_trial()
-                return
-        self.note.setText("Eksperimen selesai. Rekaman tersimpan di folder runs.")
-
     def accept(self):
+        self.require_link()
         self.idle()
         if not self.proposal:
             raise ValueError("Jalankan step ID yang valid dahulu.")
         gains, mode = self.proposal
-        if (
-            QMessageBox.question(
-                self,
-                "Konfirmasi SIMC",
-                f"Terapkan {MODES[mode]} dengan gain {np.round(gains, 4)}?",
-            )
-            == QMessageBox.Yes
-        ):
-            self.cmd("GAINS", *[f"{v:.4f}" for v in gains])
-            self.cmd("MODE", mode)
+        answer = QMessageBox.question(self, "Konfirmasi SIMC",
+                                      f"Terapkan {MODES[mode]} dengan gain {np.round(gains, 4)}?")
+        if answer != QMessageBox.Yes:
+            return
+
+        def applied():
             self.mode.setCurrentIndex(mode)
             for w, v in zip(self.gains, gains):
                 w.setValue(v)
             self.proposal = None
-            self.note.setText("Gain SIMC diterapkan.")
+            self.refresh_enabled()
+            self.notify("Gain SIMC diterapkan. Tekan START atau jalankan Benchmark untuk mengujinya.", "ok")
 
-    def abort_job(self):
-        self.job = None
-        self.proposal = None
-        try:
-            self.cmd("ABORT")
-        finally:
-            self.end_record()
+        self.send("accept", [("GAINS", *[f"{v:.4f}" for v in gains]), ("MODE", mode)],
+                  self.acceptbtn, applied)
 
+    # ------------------------------------------------------------ telemetri
     def poll(self):
-        if not self.link:
+        link = self.link
+        if not link:
             return
-        try:
-            if not self.link.alive or time.monotonic() - self.last_rx > 2:
-                self.disconnect()
-                raise ValueError("Telemetri terputus. Hubungkan kembali.")
-            changed = False
-            while not self.link.fq.empty():
-                row = self.link.fq.get_nowait()
-                self.last_rx = time.monotonic()
-                if self.clock.add(row[0], row[1], getattr(row, "epoch", None)):
-                    self.disconnect()
-                    raise ValueError("MCU memulai sesi baru. Hubungkan kembali.")
-                r = Fast(*row)
-                self.last_frame = r
-                self.trace.append(
-                    (self.clock.elapsed / 1e6, r.pv10 / 10, r.sp, r.u10 / 10)
-                )
-                if self.file:
-                    self.writer.writerow([*row, self.clock.session])
-                if self.close_on_idle and r.st == 0 and r.u10 == 0:
-                    self.end_record()
-                if self.job:
-                    self.advance(row)
-                changed = True
-            if changed:
-                r = self.last_frame
-                t, pv, sp, u = np.array(self.trace).T
-                for line, data in zip(self.lines, (pv, sp, u)):
-                    line.setData(t, data)
-                self.set_running(r.st in (1, 2, 3))
-                self.rpm.setText(f"{r.rpm10 / 10:.1f} RPM")
-                self.power.setText(
-                    f"PWM {r.u10 / 10:.1f}%   ·   {r.v_mV / 1000:.2f} V   ·   {r.i_mA} mA"
-                )
-                self.state.setText(
-                    f"{STATES[r.st]}   ·   {MODES[r.md]}   ·   DIR {r.dr}   ·   SP {r.sp} RPM   ·   fault {self.link.status.get('fault', '—')}"
-                )
-        except Exception as exc:
-            if self.job:
-                try:
-                    self.abort_job()
-                except Exception:
-                    pass
-            self.note.setText(str(exc))
+        if not link.alive or time.monotonic() - self.last_rx > 2:
+            self.disconnect("Telemetri terputus. Hubungkan kembali.")
+            return
+        changed = False
+        while self.link is link:
+            try:
+                row = link.fq.get_nowait()
+            except Empty:
+                break
+            changed = True
+            self.on_frame(row)
+        if changed and self.link is link:
+            self.refresh_live()
+
+    def on_frame(self, row):
+        self.last_rx = time.monotonic()
+        if self.clock.add(row[0], row[1], getattr(row, "epoch", None)):
+            self.disconnect("MCU memulai sesi baru (reset). Hubungkan kembali.")
+            return
+        r = Fast(*row)
+        self.last_frame = r
+        self.trace.append((self.clock.elapsed / 1e6, r.pv10 / 10, r.sp, r.u10 / 10))
+        self.recorder.write(row, self.clock.session)
+        if self.close_on_idle and r.st == 0 and r.u10 == 0:
+            self.recorder.close()
+            self.close_on_idle = False
+            self.refresh_enabled()
+        exp = self.exp
+        if exp:
+            try:
+                exp.advance(row, self.clock.elapsed)
+            except Exception as exc:
+                self.drain(exp)
+                self.abort_job(str(exc))
+                return
+            self.drain(exp)
+
+    def refresh_live(self):
+        r = self.last_frame
+        if r is None:
+            return
+        t, pv, sp, u = np.array(self.trace).T
+        for line, data in zip(self.lines, (pv, sp, u)):
+            line.setData(t, data)
+        self.set_running(r.st in (1, 2, 3) or self.start_pending or self.exp is not None)
+        self.rpm.setText(f"{r.rpm10 / 10:.1f} RPM")
+        self.power.setText(f"PWM {r.u10 / 10:.1f}%  ·  {r.v_mV / 1000:.2f} V  ·  {r.i_mA} mA")
+        fault = self.link.status.get("fault", "0") if self.link else "0"
+        name = FAULTS[int(fault)] if fault.isdigit() and int(fault) < len(FAULTS) else fault
+        self.state.setText(f"{MODES[r.md]} · DIR {r.dr} · SP {r.sp} RPM · fault {name}")
+        if r.st != self.last_state:
+            self.last_state = r.st
+            self.set_badge(STATES[r.st], r.st)
+            if r.st == 4:
+                self.notify(f"FAULT {name}. Tunggu poros berhenti, atasi penyebabnya, lalu Clear fault.", "error")
+            self.refresh_enabled()
 
     def closeEvent(self, event):
-        try:
-            self.disconnect()
-        finally:
-            event.accept()
+        self.exp = None
+        self.recorder.close()
+        if self.link:
+            self.worker.close("")
+        self.worker.shutdown()
+        event.accept()
+
+
+def single_instance():
+    lock = QLockFile(os.path.join(QDir.tempPath(), "pens_drivelab.lock"))
+    lock.setStaleLockTime(0)  # lock aplikasi yang crash tetap dikenali lewat PID
+    return lock if lock.tryLock(0) else None
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    app.setStyleSheet(STYLE)
+    app.setStyleSheet(style.STYLE)
+    instance = single_instance()
+    if instance is None:
+        QMessageBox.warning(None, "PENS DriveLab",
+                            "PENS DriveLab sudah terbuka. Tutup jendela lain dulu: "
+                            "COM10 hanya bisa dipakai satu aplikasi.")
+        sys.exit(1)
     window = Dashboard()
     window.show()
-    sys.exit(app.exec())
+    code = app.exec()
+    instance.unlock()
+    sys.exit(code)

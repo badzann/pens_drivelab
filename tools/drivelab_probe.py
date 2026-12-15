@@ -225,7 +225,8 @@ class Link:
             if self.hb:
                 n += 1
                 try:
-                    self.port.write(wrap("H,%d" % n))
+                    with self.lock:
+                        self.port.write(wrap("H,%d" % n))
                 except Exception:
                     break
             time.sleep(0.2)  # 5 Hz
@@ -236,7 +237,8 @@ class Link:
         self.next_id += 1
         payload = "C,%d,%s" % (cid, ",".join([verb] + [str(a) for a in args]))
         for _ in range(retries):
-            self.port.write(wrap(payload))
+            with self.lock:
+                self.port.write(wrap(payload))
             deadline = time.time() + timeout
             with self.ack_cv:
                 while cid not in self.acks and time.time() < deadline:
