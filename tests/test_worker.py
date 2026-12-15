@@ -97,6 +97,44 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn("DIR", sent)
         self.assertLess(self.pump.gap, 0.1)
 
+    def test_stop_cancels_start_before_write(self):
+        port = FakePort(silent={"SP"})
+        self.connect(port)
+        self.worker.submit("start", [("SP", 200), ("START",)])
+        self.worker.submit("begin", [("TEST", "BEGIN", "BENCH")])
+        self.assertTrue(self.pump.until(lambda: "SP" in port.verbs, 1))
+        self.worker.stop()
+        self.assertTrue(self.pump.until(lambda: "stop" in self.results, 2))
+        self.assertEqual(port.controls()[2:], [["SP", "200"], ["STOP"]])
+
+    def test_cancel_at_locked_write(self):
+        port = FakePort()
+        self.connect(port)
+        link = self.worker.link
+        cid = link.next_id
+        with link.lock:
+            self.worker.submit("start", [("START",)])
+            self.assertTrue(self.pump.until(lambda: link.next_id != cid, 1))
+            self.worker.stop()
+        self.assertTrue(self.pump.until(lambda: "stop" in self.results, 1))
+        self.assertEqual(port.controls()[2:], [["STOP"]])
+
+    def test_close_interrupts_pending_command(self):
+        port = FakePort(silent={"START"})
+        self.connect(port)
+        self.worker.submit("start", [("START",)])
+        self.assertTrue(self.pump.until(lambda: "START" in port.verbs, 1))
+        self.worker.close("reset")
+        self.assertTrue(self.pump.until(lambda: self.down, 2))
+        self.assertEqual(port.controls()[2:], [["START"], ["BYE"]])
+
+    def test_heartbeat_during_missing_ack(self):
+        port = FakePort(silent={"GAINS"})
+        self.connect(port)
+        self.worker.submit("setup", [("GAINS", 0.5, 0, 0)])
+        self.assertTrue(self.pump.until(lambda: "setup" in self.results, 2))
+        self.assertGreaterEqual(sum(raw.startswith(b"$H,") for raw in port.frames), 2)
+
     def test_stop_without_ack_drops_link(self):
         port = FakePort(silent={"STOP"})
         self.connect(port)

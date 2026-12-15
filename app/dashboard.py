@@ -139,6 +139,8 @@ class Dashboard(QWidget):
         self.last_state = None
         self.close_on_idle = False
         self.start_pending = False
+        self.stop_pending = False
+        self.stop_acked_at = None
         self.pending = {}
         self.busy = set()
         self.serial_no = 0
@@ -432,7 +434,7 @@ class Dashboard(QWidget):
 
     def refresh_enabled(self):
         connected = self.link is not None
-        locked = self.exp is not None
+        locked = self.exp is not None or self.start_pending or self.stop_pending
         m = self.mode.currentIndex()
         rules = [(self.sp, m != 0), (self.pwm, m == 0), (self.gains[0], m != 0),
                  (self.gains[1], m in (2, 4)), (self.gains[2], m in (3, 4)),
@@ -528,6 +530,7 @@ class Dashboard(QWidget):
         self.proposal = None
         self.link = None
         self.start_pending = False
+        self.stop_pending = False
         self.close_on_idle = False
         self.recorder.close()
         self.worker.close(reason)
@@ -541,6 +544,7 @@ class Dashboard(QWidget):
         self.exp = None
         self.proposal = None
         self.start_pending = False
+        self.stop_pending = False
         self.close_on_idle = False
         self.recorder.close()
         self.last_frame = None
@@ -557,6 +561,8 @@ class Dashboard(QWidget):
         self.notify(reason or "Koneksi ditutup.", "error" if reason else "info")
 
     def idle(self):
+        if self.start_pending or self.stop_pending:
+            raise ValueError("Tunggu konfirmasi status motor.")
         f = self.last_frame
         if not f or f.st != 0 or abs(f.rpm10) >= 300:
             raise ValueError("Tunggu IDLE dan poros berhenti.")
@@ -585,7 +591,7 @@ class Dashboard(QWidget):
 
     def toggle_run(self):
         f = self.last_frame
-        if self.exp or self.start_pending or (f is not None and f.st in (1, 2, 3)):
+        if self.exp or self.start_pending or self.stop_pending or (f is not None and f.st in (1, 2, 3)):
             self.stop()
         else:
             self.start()
@@ -596,38 +602,56 @@ class Dashboard(QWidget):
         cmds = self.control_commands() + [("START",)]
         self.start_pending = True
         self.set_running(True)
+        self.refresh_enabled()
+        link = self.link
 
         def finished(message=None):
-            self.start_pending = False
+            if self.link is not link or self.stop_pending:
+                return
             if message is not None:
+                # Jika ACK START hilang, motor mungkin sudah bergerak. Tetap tawarkan STOP.
+                if "Tidak ada ack untuk START" not in message:
+                    self.start_pending = False
+                    self.refresh_enabled()
                 self.notify(message, "error")
             else:
-                self.notify("START diterima.", "ok")
+                self.notify("START diterima. Pantau status motor.", "ok")
 
         self.send("start", cmds, None, finished, finished)
         self.notify("Mengirim parameter dan START…")
 
     def stop(self):
         self.require_link()
-        self.close_on_idle = self.exp is not None
+        if self.stop_pending and any(tag.startswith("stop#") for tag in self.pending):
+            return
+        if self.exp is not None:
+            self.close_on_idle = True
         self.exp = None
         self.start_pending = False
-        self.serial_no += 1
-        tag = f"stop#{self.serial_no}"
-        self.pending[tag] = (None, lambda: self.notify("STOP diterima. Pantau IDLE dan RPM.", "ok"),
-                             lambda m: self.notify(m, "error"))
-        self.worker.stop(tag)
+        self.request_stop("STOP")
         self.notify("STOP dikirim…", "warn")
         self.refresh_enabled()
+
+    def request_stop(self, verb):
+        self.stop_pending = True
+        self.stop_acked_at = None
+        self.set_running(True)
+        self.serial_no += 1
+        tag = f"{verb.lower()}#{self.serial_no}"
+
+        def acknowledged():
+            self.stop_acked_at = time.monotonic()
+            if verb == "STOP":
+                self.notify("STOP diterima. Pantau IDLE dan RPM.", "ok")
+
+        self.pending[tag] = (None, acknowledged, lambda m: self.notify(m, "error"))
+        self.worker.stop(tag, verb)
 
     def abort_job(self, message):
         self.exp = None
         self.proposal = None
         if self.link:
-            self.serial_no += 1
-            tag = f"abort#{self.serial_no}"
-            self.pending[tag] = (None, None, lambda m: self.notify(m, "error"))
-            self.worker.stop(tag, "ABORT")
+            self.request_stop("ABORT")
         self.recorder.close()
         self.notify(message, "error")
         self.refresh_enabled()
@@ -725,19 +749,30 @@ class Dashboard(QWidget):
             modes=modes[1:] if modes else [], bases=bases[1:], amp=round((us - ub) * 10),
             quantize=self.quant.isChecked,
         )
-        self.send_experiment(setup)
-        self.exp.begin_trial()
-        self.drain(self.exp)
+        self.set_running(True)
+        self.send_experiment(setup, self.exp.begin_trial)
         if warning:
             self.notify(warning, "warn")
         self.refresh_enabled()
 
-    def send_experiment(self, commands):
-        self.send("exp", commands, on_fail=self.experiment_failed)
+    def send_experiment(self, commands, on_ok):
+        exp, link = self.exp, self.link
+        epoch = link.epoch
 
-    def experiment_failed(self, message):
-        if self.exp:
-            self.abort_job(message)
+        def finished(message=None):
+            # Sinyal Qt lama bisa baru diproses setelah STOP, reset atau sambung ulang.
+            if self.exp is not exp or self.link is not link or link.epoch != epoch or not link.alive:
+                return
+            if message is not None:
+                self.abort_job(message)
+                return
+            try:
+                on_ok()
+                self.drain(exp)
+            except Exception as exc:
+                self.abort_job(str(exc))
+
+        self.send("exp", commands, on_ok=finished, on_fail=finished)
 
     def drain(self, exp):
         events, exp.out = exp.out, []
@@ -833,6 +868,14 @@ class Dashboard(QWidget):
             return
         r = Fast(*row)
         self.last_frame = r
+        if self.start_pending and r.st in (1, 4):
+            self.start_pending = False
+            self.refresh_enabled()
+        # Frame IDLE lama bisa menunggu di fq sebelum STOP dikirim.
+        if (self.stop_pending and self.stop_acked_at is not None and r.st in (0, 4)
+                and r.u10 == 0 and getattr(row, "received_at", 0) > self.stop_acked_at):
+            self.stop_pending = False
+            self.refresh_enabled()
         self.trace.append((self.clock.elapsed / 1e6, r.pv10 / 10, r.sp, r.u10 / 10))
         self.recorder.write(row, self.clock.session)
         if self.close_on_idle and r.st == 0 and r.u10 == 0:
@@ -856,7 +899,7 @@ class Dashboard(QWidget):
         t, pv, sp, u = np.array(self.trace).T
         for line, data in zip(self.lines, (pv, sp, u)):
             line.setData(t, data)
-        self.set_running(r.st in (1, 2, 3) or self.start_pending or self.exp is not None)
+        self.set_running(r.st in (1, 2, 3) or self.start_pending or self.stop_pending or self.exp is not None)
         self.rpm.setText(f"{r.rpm10 / 10:.1f} RPM")
         self.power.setText(f"Duty {r.u10 / 10:.1f}%  ·  {r.v_mV / 1000:.2f} V  ·  {r.i_mA} mA")
         fault = self.link.status.get("fault", "0") if self.link else "0"

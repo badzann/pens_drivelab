@@ -17,9 +17,12 @@ STATUS = "S,1,100,0,0,2,0,1,0.5000,1.0000,0.0000,60,1000,1,3500,4000,800,82,0,0,
 
 
 class FakePort:
-    def __init__(self, delay=None, silent=(), ident=IDENT, stale_frames=0):
+    def __init__(self, delay=None, silent=(), ident=IDENT, stale_frames=0, reject=()):
         self.delay = dict(delay or {})
         self.silent = set(silent)
+        self.reject = set(reject)
+        self.frames = []  # semua byte terkirim, termasuk H dan retry
+        self.state = 0
         self.verbs = []  # urutan perintah C yang diterima, termasuk retry
         self.ids = {}  # id perintah -> verb, urutan kedatangan pertama (tanpa retry)
         self.closed = False
@@ -45,7 +48,7 @@ class FakePort:
         if now - self._last_f >= 0.02:
             self._last_f = now
             self._seq += 1
-            self._push(f"F,{self._seq % 65536},{self._seq * 20000},0,2,0,0,0,0,0,0,24000,0,8")
+            self._push(f"F,{self._seq % 65536},{self._seq * 20000},{self.state},2,0,0,0,0,0,0,24000,0,8")
 
     def read(self, n):
         self._frame_f()
@@ -56,7 +59,12 @@ class FakePort:
             del self._out[:n]
         return data
 
+    def controls(self):
+        payloads = (unwrap(raw.rstrip()) for raw in self.frames)
+        return [p.split(",")[2:] for p in payloads if p and p.startswith("C,")]
+
     def write(self, data):
+        self.frames.append(bytes(data))
         for line in data.split(b"\n"):
             payload = unwrap(line) if line else None
             if not payload or not payload.startswith("C,"):
@@ -65,7 +73,11 @@ class FakePort:
             self.verbs.append(verb)
             if cid not in self.ids:
                 self.ids[cid] = verb
-            if verb in self.silent:
+            key = " ".join(payload.split(",")[2:4]) if verb == "TEST" else verb
+            if key in self.reject:
+                self._push(f"A,{cid},ERR,5")
+                continue
+            if verb in self.silent or key in self.silent:
                 continue
             wait = self.delay.get(verb, 0)
             if wait:

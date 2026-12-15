@@ -39,10 +39,13 @@ def main():
     app = QApplication.instance() or QApplication([])  # noqa: F841
     win = Dashboard()
     sent = []
-    win.worker.submit = lambda tag, cmds: sent.extend(c[0] for c in cmds)
+    def send(cmds, on_ok):
+        sent.extend(c[0] for c in cmds)
+        on_ok()
+
     with tempfile.TemporaryDirectory() as tmp:
         win.output = Path(tmp)
-        exp = Experiment("BENCH", win.send_experiment, win.recorder, mode=0, base=1000,
+        exp = Experiment("BENCH", send, win.recorder, mode=0, base=1000,
                          step=2500, ub=50, us=150, hold=6, pid=0, factor=2, tf=0.06, aw=True,
                          limit=15.0)
         win.exp = exp

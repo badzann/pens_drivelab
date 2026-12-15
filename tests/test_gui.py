@@ -70,6 +70,136 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(self.pump.until(lambda: self.win.applybtn.isEnabled(), 3))
         self.assertLess(self.pump.gap, 0.1)
 
+    def test_stop_interrupts_lost_start_ack(self):
+        self.connect(FakePort(silent={"START"}))
+        self.win.runbtn.click()
+        self.assertTrue(self.pump.until(lambda: "START" in self.port.verbs, 2))
+        self.win.runbtn.click()
+        self.assertTrue(self.pump.until(lambda: "STOP" in self.port.verbs, 2))
+        controls = self.port.controls()
+        self.assertEqual(controls[controls.index(["START"]):], [["START"], ["STOP"]])
+
+    def test_start_ack_before_running_is_still_stop(self):
+        self.connect(FakePort(delay={"STOP": 0.15}))
+        w = self.win
+        w.runbtn.click()
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.pump.until(lambda: False, 0.1)  # F masih IDLE sesudah ACK
+        self.assertEqual(w.runbtn.text(), "STOP")
+        self.assertFalse(w.benchbtn.isEnabled())
+        w.runbtn.click()
+        self.assertTrue(self.pump.until(lambda: "STOP" in self.port.verbs, 1))
+        self.pump.until(lambda: False, 0.06)
+        self.assertEqual(w.runbtn.text(), "STOP")
+        self.assertTrue(self.pump.until(lambda: w.runbtn.text() == "START", 1))
+        self.assertEqual(self.port.verbs.count("START"), 1)
+        w.runbtn.click()
+        self.port.state = 1
+        self.assertTrue(self.pump.until(lambda: w.last_frame.st == 1 and not w.start_pending, 2))
+        self.assertEqual(w.runbtn.text(), "STOP")
+
+    def test_can_repeat_stop_after_ack_if_still_running(self):
+        self.connect(FakePort())
+        w = self.win
+        self.port.state = 1
+        self.assertTrue(self.pump.until(lambda: w.runbtn.text() == "STOP", 1))
+        for n in (1, 2):
+            w.runbtn.click()
+            self.assertTrue(self.pump.until(lambda: not w.pending, 1))
+            self.assertEqual(self.port.verbs.count("STOP"), n)
+
+    def test_old_idle_cannot_complete_stop(self):
+        self.connect(FakePort())
+        w = self.win
+        w.timer.stop()
+        self.pump.until(lambda: not w.link.fq.empty(), 1)
+        old_idle = w.link.fq.get_nowait()
+        w.stop()
+        self.assertTrue(self.pump.until(lambda: not w.pending, 1))
+        w.on_frame(old_idle)
+        w.refresh_live()
+        self.assertEqual(w.runbtn.text(), "STOP")
+        w.timer.start(40)
+        self.assertTrue(self.pump.until(lambda: w.runbtn.text() == "START", 1))
+
+    def test_boot_during_setup_cancels_retry_and_begin(self):
+        self.connect(FakePort(silent={"GAINS"}))
+        w = self.win
+        w.benchbtn.click()
+        self.assertTrue(self.pump.until(lambda: "GAINS" in self.port.verbs, 2))
+        self.port._push("E,1,BOOT,2")
+        self.assertTrue(self.pump.until(lambda: self.port.closed and w.link is None, 2))
+        self.assertEqual(self.port.verbs.count("GAINS"), 1)
+        self.assertNotIn("TEST", self.port.verbs)
+        self.assertIsNone(w.exp)
+        self.assertFalse(w.recorder.active)
+
+    def test_failed_prerequisite_never_starts_trial(self):
+        self.connect(FakePort())
+        w, port = self.win, self.port
+        for failure in ("reject", "silent"):
+            for verb in ("CAL", "DIR", "MODE", "TF", "AW", "GAINS", "SP", "PWM"):
+                with self.subTest(failure=failure, verb=verb):
+                    w.mode.setCurrentIndex(0)
+                    getattr(port, failure).add(verb)
+                    start = len(port.controls())
+                    w.benchbtn.click()
+                    if failure == "reject":
+                        time.sleep(0.08)  # callback Qt tertahan, worker tetap berjalan
+                    self.assertTrue(self.pump.until(
+                        lambda: w.exp is None and not w.pending and w.benchbtn.isEnabled(), 3))
+                    getattr(port, failure).remove(verb)
+                    commands = port.controls()[start:]
+                    self.assertIn(verb, [c[0] for c in commands])
+                    self.assertNotIn(["TEST", "BEGIN", "BENCH"], commands)
+                    self.assertFalse(w.recorder.active)
+                    self.assertEqual(w.table.rowCount(), 0)
+
+    def test_suite_mode_failure_does_not_begin_next_block(self):
+        self.connect(FakePort())
+        w = self.win
+        w.experiment("BENCH", [2, 1])
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.port.reject.add("MODE")
+        start = len(self.port.controls())
+        exp = w.exp
+        from dashboard import TABLE
+        exp.results = [{key: 1.0 for _, key, _ in TABLE}] * 3
+        exp.finish_bench()
+        time.sleep(0.08)
+        self.assertTrue(self.pump.until(lambda: w.exp is None, 2))
+        self.assertEqual(self.port.controls()[start:], [["MODE", "1"], ["ABORT"]])
+
+    def test_end_error_no_success_or_repeat(self):
+        from bench_table import RUNS, rows
+        self.connect(FakePort(reject={"TEST END"}))
+        w = self.win
+        w.benchbtn.click()
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        exp = w.exp
+        w.timer.stop()  # gunakan hanya data CSV saat replay
+        for row in rows(RUNS[0]):
+            exp.advance(row, row[1])
+            if exp.phase and w.pending:
+                self.assertTrue(self.pump.until(lambda: not w.pending, 1))
+        idle = [0] * 13
+        exp.advance(idle, row[1] + 20000)
+        self.assertTrue(self.pump.until(lambda: w.exp is None, 2))
+        self.assertEqual(len(exp.runs), 0)
+        self.assertEqual(w.table.rowCount(), 0)
+        self.assertFalse(list(w.output.glob("*.metrics.json")))
+        self.assertEqual(self.port.controls()[-2:], [["TEST", "END"], ["ABORT"]])
+
+    def test_cancelled_setup_callback_cannot_restart(self):
+        self.connect(FakePort())
+        w = self.win
+        w.benchbtn.click()
+        time.sleep(0.12)  # setup sudah dibalas, callback masih di antrean Qt
+        w.stop()
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertNotIn("TEST", self.port.verbs)
+        self.assertFalse(w.recorder.active)
+
     def test_manual_recording_writes_old_format(self):
         self.connect(FakePort())
         self.win.recbtn.click()

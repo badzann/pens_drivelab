@@ -72,6 +72,7 @@ class Experiment:
         self.modes, self.bases, self.amp = list(modes), list(bases), amp
         self.runs, self.results, self.models = [], [], []
         self.phase, self.rows, self.origin = 0, [], None
+        self.acked = False  # phase 0 juga dipakai selama setup, MODE dan END
         self.out = []
 
     def protocol(self):
@@ -83,19 +84,26 @@ class Experiment:
         self.out.append(event)
 
     def begin_trial(self):
+        self.acked = False
         cmds = [("SP", self.base)]
         if not self.mode:
             cmds.append(("PWM", self.ub))
+        self.send(cmds, self._begin)
+
+    def _begin(self):
         self.recorder.open(self.kind, self.protocol())
-        self.send(cmds + [("TEST", "BEGIN", self.kind)])
         self.phase, self.rows, self.origin = 1, [], None
+        self.send([("TEST", "BEGIN", self.kind)], self._phase_acked)
         self.emit("note", f"{self.kind} {MODES[self.mode]} · ulangan {len(self.runs) + 1}/3")
+
+    def _phase_acked(self):
+        self.acked = True
 
     def advance(self, row, elapsed):
         if row[2] == 4:
             raise ValueError("FAULT saat eksperimen.")
         if self.phase == 0:
-            if row[2] == 0 and abs(row[6]) < 300:
+            if self.acked and row[2] == 0 and abs(row[6]) < 300:
                 if len(self.runs) == 3:
                     self.finish()
                 else:
@@ -114,23 +122,28 @@ class Experiment:
                 return
             self.origin = elapsed
         duration = self.hold if self.kind == "ID" else (6 if phase == 1 else 12)
-        if elapsed - self.origin < duration * 1e6:
+        # F berisi marker bisa tiba sebelum callback ACK. Simpan marker, tahan transisi.
+        if not self.acked or elapsed - self.origin < duration * 1e6:
             return
+        self.acked = False
         if phase == 1 or (phase == 2 and self.kind == "ID"):
             following = phase + 1
             if self.mode:
                 value = ("SP", self.step if following == 2 else self.base)
             else:
                 value = ("PWM", self.us if following == 2 else self.ub)
-            self.send([("TEST", "PHASE", following), value])
             self.phase, self.origin = following, None
+            self.send([("TEST", "PHASE", following), value], self._phase_acked)
         else:
-            self.send([("TEST", "END")])
-            self.recorder.close()
-            self.runs.append(self.rows)
             self.phase, self.origin = 0, None
-            if self.kind == "BENCH":
-                self.bench_repetition()
+            self.send([("TEST", "END")], self._end_acked)
+            self.recorder.close()
+
+    def _end_acked(self):
+        self.runs.append(self.rows)
+        if self.kind == "BENCH":
+            self.bench_repetition()
+        self.acked = True
 
     def bench_repetition(self):
         m = metrics(self.rows, self.step, self.base)
@@ -191,8 +204,8 @@ class Experiment:
         self.emit("summary", f"{name} rerata", self.mode, self.step, list(self.results))
         if self.modes:
             self.mode = self.modes.pop(0)
-            self.send([("MODE", self.mode)])
             self.runs, self.results = [], []
-            self.begin_trial()
+            self.acked = False
+            self.send([("MODE", self.mode)], self.begin_trial)
             return
         self.emit("done", "Eksperimen selesai. Rekaman tersimpan di folder runs.")

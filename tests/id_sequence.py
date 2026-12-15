@@ -15,9 +15,14 @@ RUNS = [ROOT / "runs" / "20261211-144715-991618_ID.csv",
 
 def main():
     sent = []
+
+    def send(commands, on_ok):
+        sent.append(commands)
+        on_ok()
+
     with tempfile.TemporaryDirectory() as tmp:
         recorder = Recorder(Path(tmp), lambda: {})
-        exp = Experiment("ID", sent.append, recorder, mode=0, base=200, step=450, ub=50, us=150,
+        exp = Experiment("ID", send, recorder, mode=0, base=200, step=450, ub=50, us=150,
                          hold=6, pid=0, factor=2, tf=0.06, aw=True, limit=15.0)
         exp.begin_trial()
         t0 = None
@@ -33,15 +38,16 @@ def main():
         recorder.close()
         assert len(exp.runs) == 2, len(exp.runs)
         one_trial = [
-            [("SP", 200), ("PWM", 50), ("TEST", "BEGIN", "ID")],
+            [("SP", 200), ("PWM", 50)],
+            [("TEST", "BEGIN", "ID")],
             [("TEST", "PHASE", 2), ("PWM", 150)],
             [("TEST", "PHASE", 3), ("PWM", 50)],
             [("TEST", "END")],
         ]
-        assert sent[:4] == one_trial, sent[:4]
-        assert sent[4:8] == one_trial, sent[4:8]
+        assert sent[:5] == one_trial, sent[:5]
+        assert sent[5:10] == one_trial, sent[5:10]
         # CSV kedua berakhir di TEST END sebelum poros diam, jadi ulangan ke-3 belum dimulai.
-        assert len(sent) == 8, sent[8:]
+        assert len(sent) == 10, sent[10:]
         assert len(list(Path(tmp).glob("*_ID.csv"))) == 2
     print("PASS urutan perintah Step ID")
 

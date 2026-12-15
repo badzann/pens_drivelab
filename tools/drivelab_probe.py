@@ -126,6 +126,10 @@ class Sample(list):
     pass
 
 
+class CommandCancelled(Exception):
+    """Perintah normal dibatalkan oleh pemilik Link atau perubahan sesi."""
+
+
 class Link:
     def __init__(self, port):
         self.port = port
@@ -176,6 +180,7 @@ class Link:
             if t == "F" and len(f) == 14:
                 row = Sample(int(x) for x in f[1:])
                 row.epoch = self.epoch
+                row.received_at = time.monotonic()
                 self.fq.put(row)
             elif t == "A":
                 with self.ack_cv:
@@ -211,7 +216,9 @@ class Link:
                 self.events.append((time.time(), p))
             elif t == "E":
                 if len(f) > 2 and f[2] == "BOOT":
-                    self.epoch += 1
+                    with self.ack_cv:
+                        self.epoch += 1
+                        self.ack_cv.notify_all()
                 self.events.append((time.time(), p))
             else:
                 self.bad_frames += 1
@@ -231,18 +238,26 @@ class Link:
                     break
             time.sleep(0.2)  # 5 Hz
 
-    def command(self, verb, *args, retries=3, timeout=0.25):
+    def command(self, verb, *args, retries=3, timeout=0.25, cancel=None, epoch=None):
         """Kirim perintah, tunggu ack. Mengembalikan (kode, detail). Perintah bersifat idempoten."""
+        def cancelled():
+            return ((cancel is not None and cancel.is_set())
+                    or (epoch is not None and epoch != self.epoch))
+
         cid = self.next_id
         self.next_id += 1
         payload = "C,%d,%s" % (cid, ",".join([verb] + [str(a) for a in args]))
         for _ in range(retries):
             with self.lock:
+                # STOP bisa datang saat menunggu lock milik heartbeat.
+                if cancelled():
+                    raise CommandCancelled
                 self.port.write(wrap(payload))
-            deadline = time.time() + timeout
             with self.ack_cv:
-                while cid not in self.acks and time.time() < deadline:
-                    self.ack_cv.wait(deadline - time.time())
+                self.ack_cv.wait_for(lambda: cancelled() or cid in self.acks, timeout)
+                if cancelled():
+                    self.acks.pop(cid, None)
+                    raise CommandCancelled
                 if cid in self.acks:
                     return self.acks.pop(cid)
         raise TimeoutError("tidak ada ack untuk %s" % payload)

@@ -17,7 +17,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from drivelab_probe import Link, ACK_NAMES  # noqa: E402
+from drivelab_probe import Link, ACK_NAMES, CommandCancelled  # noqa: E402
 
 FIRMWARE = ["PDL", "1", "D2.0"]
 STOP_LOST = "STOP tidak di-ack. Matikan catu 24 V dan periksa kabel USB."
@@ -60,6 +60,11 @@ class SerialWorker(QObject):
         with self._cv:
             if urgent:
                 self._cancel.set()
+                link = self.link
+                if link:
+                    # Jangan tunggu lock tulis serial di thread GUI.
+                    with link.ack_cv:
+                        link.ack_cv.notify_all()
                 dropped = [old[1] for old in self._normal if old[0] == "cmds"]
                 self._normal.clear()
                 self._urgent.append(item)
@@ -115,6 +120,7 @@ class SerialWorker(QObject):
             link.close()
             self.linkDown.emit(str(exc) or type(exc).__name__)
             return
+        self._epoch = link.epoch
         self.link = link
         self.linkUp.emit(
             {"ident": list(link.ident), "status": dict(link.status), "calibration": calibration}
@@ -131,7 +137,12 @@ class SerialWorker(QObject):
                 return
             verb = command[0]
             try:
-                code, detail = link.command(*command)
+                code, detail = link.command(*command, cancel=self._cancel, epoch=self._epoch)
+            except CommandCancelled:
+                if link.epoch != self._epoch:
+                    self._close("MCU memulai sesi baru (reset). Hubungkan kembali.", bye=False)
+                self.done.emit(tag, False, "Perintah dibatalkan.")
+                return
             except TimeoutError:
                 self.done.emit(tag, False, f"Tidak ada ack untuk {verb}. Periksa kabel USB.")
                 return
