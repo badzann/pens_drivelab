@@ -59,8 +59,11 @@ from timeline import Timeline  # noqa: E402
 FAULTS = ["—", "COMM", "OVERSPEED", "STALL", "OVERCURRENT", "UNDERVOLT", "OVERVOLT",
           "ENC_SIGN", "REV_TIMEOUT", "OVERRUN"]
 OL_NA = "Tidak berlaku untuk OL: OL dikendalikan duty, bukan target RPM."
-DUTY_TIP = ("Duty = persen waktu sinyal PWM di pin D3 bernilai 1. Sinyal PWM sendiri 0/1 (kHz); "
-            "yang ditampilkan adalah duty per tick 20 ms dari kontroler.")
+DUTY_TIP = ("Duty = perintah kontroler ke motor, per tick 20 ms. Level pin D3 bisa terbalik: "
+            "saat CW pin bernilai 100% − duty. Gelombang pin yang terukur ada di panel PWM.")
+PWM_TIP = ("Gelombang pin D3 diukur firmware D2.1 dari tepi naik/turun, rata-rata tiap 100 ms. "
+           "Sumbu waktu memakai periode terukur (Due ±1 kHz). \"ke motor\" memperhitungkan arah: "
+           "CW membalik level pin.")
 TABLE = [
     ("Mode", None, "Mode kontrol dan nomor ulangan."),
     ("Rise (s)", "rise_s", "Waktu naik dari 10% ke 90% perubahan respons."),
@@ -313,16 +316,40 @@ class Dashboard(QWidget):
         tabs = QTabWidget()
         live = QWidget()
         graphs = QVBoxLayout(live)
+        bottom = QHBoxLayout()
         self.lines = []
+        charts = []
         for title, signals in [("Kecepatan (RPM)", [("PV", style.ACCENT), ("Setpoint", style.WARN)]),
                                ("Duty (%)", [("Duty", "#8eb3f8")])]:
             chart = self.chart(title, self.clear_live_plot,
                                "Bersihkan sinyal live. Telemetri dan rekaman CSV tidak terpengaruh.")
             if title.startswith("Duty"):
                 chart.setToolTip(DUTY_TIP)
-            graphs.addWidget(chart)
+            charts.append(chart)
             for name, color in signals:
                 self.lines.append(chart.plot(name=name, pen=pg.mkPen(color, width=2)))
+        self.speed_chart, self.duty_chart = charts
+        # Kotak kanan bawah: gelombang PWM pin D3 dari frame W (periode dan high terukur).
+        self.pwm_chart = pg.PlotWidget(background=style.PLOT_BG)
+        self.pwm_chart.setLabel("left", "Level pin D3")
+        self.pwm_chart.setLabel("bottom", "Waktu (ms)")
+        self.pwm_chart.showGrid(x=True, y=True, alpha=0.15)
+        self.pwm_chart.setYRange(-0.1, 1.7, padding=0)   # ruang di atas HIGH untuk teks
+        self.pwm_chart.getAxis("left").setTicks([[(0, "LOW"), (1, "HIGH")]])
+        self.pwm_chart.setMouseEnabled(x=False, y=False)
+        self.pwm_chart.setToolTip(PWM_TIP)
+        self.pwm_curve = self.pwm_chart.plot(pen=pg.mkPen("#8eb3f8", width=2))
+        # Teks di dalam area plot (koordinat piksel ViewBox) supaya tidak melebarkan kotak.
+        self.pwm_label = pg.TextItem(color=style.MUTED, anchor=(0, 0))
+        self.pwm_label.setParentItem(self.pwm_chart.getPlotItem().getViewBox())
+        self.pwm_label.setPos(6, 4)
+        self.pwm_text = ""
+        self.pwm_shown = None
+        self.show_pwm(None)
+        graphs.addWidget(self.speed_chart, 3)
+        graphs.addLayout(bottom, 2)
+        bottom.addWidget(self.duty_chart, 1)
+        bottom.addWidget(self.pwm_chart, 1)
         tabs.addTab(live, "Live")
 
         exp = QWidget()
@@ -404,6 +431,36 @@ class Dashboard(QWidget):
 
         b.clicked.connect(invoke)
         return b
+
+    def show_pwm(self, wave, dr=0):
+        """Gambar 3 periode gelombang pin D3 dengan sumbu waktu nyata (ms)."""
+        key = (wave, dr)
+        if key == self.pwm_shown:
+            return
+        self.pwm_shown = key
+        if wave is None:
+            self.pwm_curve.setData([], [])
+            self.pwm_chart.setXRange(0, 3, padding=0)
+            text = "Belum ada data PWM.\nPerlu firmware D2.1 dan koneksi aktif."
+        else:
+            n, period, high, level, _ = wave
+            if n:
+                t, h = period / 1000, high / 1000
+                x = [v for k in range(3) for v in (k * t, k * t + h, k * t + h, (k + 1) * t)]
+                y = [1, 1, 0, 0] * 3
+                pin = 100 * high / period
+                motor = 100 - pin if dr == 0 else pin
+                text = (f"f {1e6 / period:.0f} Hz · T {t:.3f} ms · high {h:.3f} ms\n"
+                        f"duty pin {pin:.1f}% · ke motor {motor:.1f}%")
+            else:
+                x, y = [0, 3], [level, level]
+                motor = (0 if level else 100) if dr == 0 else (100 if level else 0)
+                text = (f"PWM diam: pin {'HIGH' if level else 'LOW'} terus\n"
+                        f"duty pin {100 * level}% · ke motor {motor}%")
+            self.pwm_curve.setData(x, y)
+            self.pwm_chart.setXRange(0, x[-1] or 3, padding=0)
+        self.pwm_text = text
+        self.pwm_label.setText(text)
 
     def clear_live_plot(self):
         self.trace.clear()
@@ -604,6 +661,7 @@ class Dashboard(QWidget):
         for line in self.lines:
             line.setData([], [])
         self.rpm.setText("—")
+        self.show_pwm(None)
         self.power.setText("Duty — · V — · I —")
         self.state.setText("—")
         self.set_badge("OFFLINE", None)
@@ -1078,6 +1136,9 @@ class Dashboard(QWidget):
         for line, data in zip(self.lines, (pv, sp, u)):
             line.setData(t, data)
         self.set_running(r.st in (1, 2, 3) or self.start_pending or self.stop_pending or self.exp is not None)
+        link = self.link
+        fresh = link is not None and getattr(link, "wave", None) and time.monotonic() - link.wave_at < 1
+        self.show_pwm(link.wave if fresh else None, r.dr)
         self.rpm.setText(f"{r.rpm10 / 10:.1f} RPM")
         self.power.setText(f"Duty {r.u10 / 10:.1f}%  ·  {r.v_mV / 1000:.2f} V  ·  {r.i_mA} mA")
         fault = self.link.status.get("fault", "0") if self.link else "0"

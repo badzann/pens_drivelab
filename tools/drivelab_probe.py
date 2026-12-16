@@ -139,6 +139,8 @@ class Link:
         self.events = []  # (waktu, payload) untuk E dan I
         self.status = {}  # frame S terakhir
         self.ident = None  # frame I terakhir
+        self.wave = None  # frame W terakhir (D2.1): (n, period_us, high_us, level, pwm)
+        self.wave_at = 0.0  # time.monotonic() saat W terakhir diterima
         self.acks = {}  # id -> (kode, detail)
         self.ack_cv = threading.Condition()
         self.next_id = 1
@@ -182,6 +184,9 @@ class Link:
                 row.epoch = self.epoch
                 row.received_at = time.monotonic()
                 self.fq.put(row)
+            elif t == "W" and len(f) == 6:
+                self.wave = tuple(int(x) for x in f[1:])
+                self.wave_at = time.monotonic()
             elif t == "A":
                 with self.ack_cv:
                     self.acks[int(f[1])] = (int(f[3]), f[4] if len(f) > 4 else "")

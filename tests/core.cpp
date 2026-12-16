@@ -63,6 +63,17 @@ int main(){
     assert(!call(p,{"CAL","UMAX","300"}).code); step(p,1620,1000); assert(p.u10==300);
   }
   puts("PASS batas duty diubah saat RUNNING (D2.1)");
+  {  // D2.1: pengukur PWM dari tepi pin D3
+    PwmMeter m; uint16_t n; uint32_t per, hi;
+    m.edge(50,false);                                     // turun tanpa naik sebelumnya: diabaikan
+    for(uint32_t k=0;k<=10;++k){ m.edge(1000+k*1000+(k&1),true); if(k<10) m.edge(1000+k*1000+300,false); }
+    m.take(n,per,hi); assert(n==10 && per==1000 && hi==300);
+    m.take(n,per,hi); assert(n==0 && per==0 && hi==0);    // tidak ada tepi: kosong
+    m.edge(11300,false); m.edge(60000,true);              // jeda 49 ms (PWM diam) bukan periode
+    m.edge(60250,false); m.edge(61000,true); m.edge(61250,false); m.edge(62000,true);
+    m.take(n,per,hi); assert(n==2 && per==1000 && hi==250);
+  }
+  puts("PASS pengukur PWM: periode, high, jeda");
   puts("PASS STALL, OVERCURRENT, UNDERVOLT, OVERVOLT, ENC_SIGN, REV_TIMEOUT, OVERRUN and clear");
   puts("PASS 5 modes, limit, reverse, stop, watchdog, sign");
 }

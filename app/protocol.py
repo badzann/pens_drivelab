@@ -68,7 +68,13 @@ def decode(raw):
         raise ValueError("invalid ack")
     if kind == "E" and len(args) < 2:
         raise ValueError("invalid event")
-    if kind not in ("S", "I", "E", "A", "C", "H"):
+    if kind == "W":  # D2.1: n, period_us, high_us, level, pwm
+        if len(args) != 5 or not all(x.isdigit() for x in args):
+            raise ValueError("invalid W fields")
+        n, period, high, level, pwm = map(int, args)
+        if level > 1 or pwm > 255 or high > period or bool(n) != bool(period):
+            raise ValueError("invalid W range")
+    if kind not in ("S", "I", "E", "A", "C", "H", "W"):
         raise ValueError("unknown type")
     return Message(kind, tuple(args))
 

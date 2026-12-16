@@ -5,7 +5,7 @@ Kontrol kecepatan motor DC loop tertutup. Firmware PID di Arduino Due, aplikasi 
 Rincian lengkap ada di `RINGKASAN_PROYEK.md`. Kalau ringkasan berbeda dengan kode, yang benar adalah kode.
 
 ## Status saat ini
-- Firmware D2.1 dan protokol v1 **dibekukan**. Jangan diubah tanpa izin eksplisit. D2.1 = D2.0 + `CAL UMAX` saat RUNNING (izin Haekal 16-12-2026).
+- Firmware D2.1 dan protokol v1 **dibekukan**. Jangan diubah tanpa izin eksplisit. D2.1 = D2.0 + `CAL UMAX` saat RUNNING + frame W pengukuran PWM D3 (izin Haekal 16-12-2026).
 - Rebuild desktop B1–B4 sudah diterapkan. B5–B8 lulus uji PC dan review. B9 menyelaraskan dokumentasi dengan kode `31e34ed` (isi identik dengan B8). Bukti lab C1 berasal dari B6.
 
 ## Struktur
@@ -19,7 +19,7 @@ Rincian lengkap ada di `RINGKASAN_PROYEK.md`. Kalau ringkasan berbeda dengan kod
 Arduino Due, Programming Port (COM10, 115200; membuka port membuat Due reset). Driver IBT-2/BTS7960 (DIR=D2, PWM=D3). Encoder D50/D52, CPR 800, ESIGN −1. Tegangan A10, arus ACS712 A11 (belum dikalibrasi). Catu 24 V.
 
 ## Protokol v1 (ringkas)
-`$payload*XX\n`, XOR, maks 120 byte. MCU→PC: F (50 Hz), S, I, A, E. PC→MCU: `C,id,VERB,...` dan `H` (heartbeat 5 Hz, timeout 1000 ms). Perintah huruf besar, case-sensitive. Detail di ringkasan bagian 5.
+`$payload*XX\n`, XOR, maks 120 byte. MCU→PC: F (50 Hz), S, I, A, E, W (D2.1, PWM terukur, 10 Hz). PC→MCU: `C,id,VERB,...` dan `H` (heartbeat 5 Hz, timeout 1000 ms). Perintah huruf besar, case-sensitive. Detail di ringkasan bagian 5.
 
 ## Fakta hardware
 - Terverifikasi pada rig lab dengan batas 15% — koneksi, telemetri, OL CW/CCW, reversing, STOP manual, CSV, P, PI, Benchmark P dan PI. Pada C1 (`e3c1268`), PI 450 RPM dengan Kp 0,5 dan Ki 1 mencapai 448,6 ± 14,6 RPM. Benchmark PI 200 → 450 selesai tiga kali.

@@ -137,6 +137,34 @@ inline int32_t rpm10From(int32_t dcnt, int32_t cpr, uint32_t dt_us) {
   return (int32_t)((num >= 0 ? num + half : num - half) / den);
 }
 
+// Pengukur PWM dari tepi pin (D2.1). edge() dipanggil dari ISR CHANGE, take() sekali per
+// jendela kirim dengan interrupt mati. Satu siklus = naik -> turun -> naik.
+struct PwmMeter {
+  static constexpr uint32_t kMaxPeriodUs = 20000;   // jeda lebih lama = PWM diam, bukan periode
+  uint32_t rise = 0, high = 0, sumPeriod = 0, sumHigh = 0;
+  uint16_t n = 0;
+  bool haveRise = false, haveHigh = false;
+
+  void edge(uint32_t t, bool level) {
+    if (level) {
+      uint32_t period = t - rise;
+      if (haveRise && haveHigh && period <= kMaxPeriodUs && n < 60000) {
+        sumPeriod += period; sumHigh += high; ++n;
+      }
+      rise = t; haveRise = true; haveHigh = false;
+    } else if (haveRise) {
+      high = t - rise; haveHigh = true;
+    }
+  }
+  // Rata-rata siklus sejak take() terakhir, dibulatkan. n = 0 berarti tidak ada siklus utuh.
+  void take(uint16_t& count, uint32_t& periodUs, uint32_t& highUs) {
+    count = n;
+    periodUs = n ? (sumPeriod + n / 2) / n : 0;
+    highUs = n ? (sumHigh + n / 2) / n : 0;
+    sumPeriod = sumHigh = 0; n = 0;
+  }
+};
+
 // Antrean frame keluar. Frame F dibuang bila ruang sisa kurang dari kHeadroom
 // supaya ack dan event tetap muat.
 class OutQueue {

@@ -87,7 +87,7 @@ Build firmware memakai `arduino:sam@1.6.12`, Encoder@1.4.4, dan LiquidCrystal@1.
 
 ## 4. Firmware D2.0
 
-D2.1 (16-12-2026, izin Haekal) sama dengan D2.0, kecuali `CAL UMAX` juga diterima saat RUNNING. Batas yang turun langsung memotong duty.
+D2.1 (16-12-2026, izin Haekal) sama dengan D2.0, dengan dua tambahan. Pertama, `CAL UMAX` juga diterima saat RUNNING, dan batas yang turun langsung memotong duty. Kedua, D2.1 mengukur PWM pin D3: interrupt CHANGE pada pin yang sama (register PIO tetap terbaca saat pin dipegang timer TIOA7), `PwmMeter` di `drivelab_proto.h` merata-rata siklus utuh, lalu frame **W** dikirim tiap 100 ms. Belum diverifikasi di hardware.
 
 ### 4.1 Penjadwalan (`DriveLab.ino`)
 - `loop()` menjalankan `controlTick()` kalau `micros() >= nextTickUs` (Ts = 20 ms), lalu `pollSerial()` (maksimal 64 byte per iterasi), `sendOne()`, dan `localUI()`.
@@ -158,6 +158,7 @@ Syarat `CLEAR`: u = 0, \|rpm\| < 30, dan penyebab fault sudah tidak aktif (OVERS
 | **I** | `PDL,1,D2.1,bootId,micros,cpr,SP_MAX(3500),RPM_REF(4000),Ts_ms(20)` |
 | **A** | `id,OK|ERR,code[,detail]` |
 | **E** | `seq,STATE,<n>` / `seq,FAULT,<nama>` / `seq,BOOT,<bootId>` / `seq,PARAM,L` |
+| **W** (D2.1) | `n,period_us,high_us,level,pwm`: rata-rata n siklus utuh dalam 100 ms, level pin saat ini, nilai `analogWrite` terakhir. n = 0 berarti pin diam. Tidak direkam ke CSV. |
 
 Field F: `sp` adalah setpoint aktif (sudah diramp), `rpm10` adalah RPM×10 dengan positif = CW, `pv10` adalah RPM×10 searah arah terpilih, `u10` adalah duty dalam ‰, dan `dcnt` adalah delta count per tick.
 

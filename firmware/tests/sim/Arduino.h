@@ -59,6 +59,9 @@ struct SimMotor {
 static SimMotor g_motor;
 
 static inline void pinMode(int, int) {}
+#define CHANGE 2
+#define digitalPinToInterrupt(p) (p)
+static inline void attachInterrupt(int, void (*)(), int) {}   // simulator tidak punya tepi PWM
 static inline void digitalWrite(int pin, int v) { if (pin == 2) { g_motor.update(); g_motor.dirPin = v; } }
 static inline void analogWrite(int pin, int v)  { if (pin == 3) { g_motor.update(); g_motor.pwmPin = v; } }
 static inline void analogReadResolution(int) {}

@@ -848,6 +848,42 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(w.note.text(), "Mengirim parameter kontrol…", "tekan kedua juga terlihat")
 
 
+class PwmPanelTests(unittest.TestCase):
+    setUp, tearDown, connect = DashboardTests.setUp, DashboardTests.tearDown, DashboardTests.connect
+
+    def test_layout_speed_on_top_duty_left_pwm_right(self):
+        w = self.win
+        w.resize(1366, 768)
+        w.show()
+        self.pump.until(lambda: False, 0.2)
+        speed, duty, pwm = (c.mapTo(w, c.rect().topLeft()) for c in (w.speed_chart, w.duty_chart, w.pwm_chart))
+        self.assertLess(speed.y(), duty.y())
+        self.assertEqual(duty.y(), pwm.y())
+        self.assertLess(duty.x(), pwm.x())
+        self.assertGreater(w.speed_chart.width(), w.duty_chart.width() + w.pwm_chart.width())
+
+    def test_pwm_wave_uses_measured_period(self):
+        w = self.win
+        self.connect(FakePort())
+        self.assertIn("Belum ada data PWM", w.pwm_text)
+        self.port._push("W,100,1000,150,0,38")
+        self.assertTrue(self.pump.until(lambda: "1000 Hz" in w.pwm_text, 2), w.pwm_text)
+        x, y = w.pwm_curve.getData()
+        self.assertAlmostEqual(x[-1], 3.0)                      # tiga periode, sumbu dalam ms
+        self.assertEqual(list(y[:4]), [1, 1, 0, 0])
+        self.assertAlmostEqual(x[1], 0.15)                      # high 150 µs
+        self.assertIn("T 1.000 ms", w.pwm_text)
+        self.assertIn("duty pin 15.0%", w.pwm_text)
+        self.assertIn("ke motor 85.0%", w.pwm_text)             # CW: level pin dibalik
+        self.port._push("W,0,0,0,1,255")
+        self.assertTrue(self.pump.until(lambda: "diam" in w.pwm_text, 2), w.pwm_text)
+        self.assertIn("HIGH", w.pwm_text)
+        x, y = w.pwm_curve.getData()
+        self.assertEqual(set(y), {1})
+        w.disconnect()
+        self.assertTrue(self.pump.until(lambda: "Belum ada data PWM" in w.pwm_text, 2))
+
+
 def ports(*items):
     return [Mock(device=d, vid=v, description=d) for d, v in items]
 

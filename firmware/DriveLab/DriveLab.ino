@@ -37,12 +37,44 @@ static uint16_t seqF = 0, seqS = 0, seqE = 0;
 static uint8_t  tickInSec   = 0;
 static bool     fastDropped = false; // frame F terakhir dibuang, dilaporkan lewat DROP_PREV
 static bool     lateThisTick = false;
+static PwmMeter pwmMeter;            // diisi ISR tepi D3 (D2.1)
+static uint8_t  lastPwm     = 0;     // nilai analogWrite terakhir di D3
+static uint8_t  pwmTicks    = 0;
+static const uint8_t PWM_REPORT_TICKS = 5;   // frame W tiap 100 ms
 
 // ---------- Output driver ----------
 static void driveWrite(uint8_t dir, int16_t u10) {
   DriveOut o = mapDrive(dir, u10);
   digitalWrite(PIN_DIR, o.dirHigh ? HIGH : LOW);
   analogWrite(PIN_PWM, o.pwm);
+  lastPwm = o.pwm;
+}
+
+// ---------- Pembacaan PWM (D2.1) ----------
+// Level pin dibaca dari register PIO. Di SAM3X register ini dan interrupt perubahan
+// tetap bekerja saat pin dipegang timer (TIOA7), jadi tidak perlu kabel tambahan.
+// digitalRead tidak dipakai: untuk pin analog ia bisa memanggil pinMode(INPUT).
+static inline bool pwmPinHigh() {
+#ifdef ARDUINO
+  return (g_APinDescription[PIN_PWM].pPort->PIO_PDSR & g_APinDescription[PIN_PWM].ulPin) != 0;
+#else
+  return false;
+#endif
+}
+
+static void pwmEdge() { pwmMeter.edge(micros(), pwmPinHigh()); }
+
+static void sendW() {
+  uint16_t n; uint32_t periodUs, highUs;
+  noInterrupts();
+  pwmMeter.take(n, periodUs, highUs);
+  bool level = pwmPinHigh();
+  interrupts();
+  char p[MAX_FRAME];
+  // W,n,period_us,high_us,level,pwm: rata-rata n siklus utuh dalam 100 ms terakhir.
+  snprintf(p, sizeof p, "W,%u,%lu,%lu,%u,%u", (unsigned)n, (unsigned long)periodUs,
+           (unsigned long)highUs, (unsigned)level, (unsigned)lastPwm);
+  outq.pushFrame(p, true);           // boleh dibuang bila antrean penuh, tidak memengaruhi DROP_PREV
 }
 
 // ---------- ADC ----------
@@ -188,6 +220,7 @@ static void controlTick() {
            (long)rpm10, (long)pv10, (long)dcnt, (unsigned)core.u10,
            (long)(vMv + (vMv >= 0 ? 0.5f : -0.5f)), (long)(iMa + (iMa >= 0 ? 0.5f : -0.5f)), (unsigned)fl);
   if (!outq.pushFrame(p, true)) fastDropped = true;
+  if (++pwmTicks >= PWM_REPORT_TICKS) { pwmTicks = 0; sendW(); }
 
   drainEvents();
   if (++tickInSec >= 50) { tickInSec = 0; core.statusDirty = true; }
@@ -235,6 +268,7 @@ void setup() {
   pinMode(PIN_DIR, OUTPUT);
   pinMode(PIN_PWM, OUTPUT);
   driveWrite(0, 0);
+  attachInterrupt(digitalPinToInterrupt(PIN_PWM), pwmEdge, CHANGE);
 
 #ifdef ARDUINO
   pinMode(26,INPUT_PULLUP); lcd.begin(16,2); pinMode(10,OUTPUT); analogWrite(10,50);

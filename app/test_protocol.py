@@ -33,6 +33,15 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 decode(frame)
 
+    def test_w_frame(self):
+        for args in ((100, 1000, 150, 0, 38), (0, 0, 0, 1, 255)):
+            message = decode(encode("W", *args))
+            self.assertEqual((message.kind, message.args), ("W", tuple(map(str, args))))
+        for args in ((1, 1000, 1001, 0, 0), (0, 1000, 0, 0, 0), (1, 1000, 1, 2, 0),
+                     (1, 1000, 1, 0, 256), (1, 1000, 1, 0)):
+            with self.assertRaises(ValueError):
+                decode(encode("W", *args))
+
     def test_fixture_matches_csv(self):
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
