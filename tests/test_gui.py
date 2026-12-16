@@ -20,6 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dashboard import Dashboard, QApplication, QMessageBox, single_instance  # noqa: E402
+import dashboard  # noqa: E402
 from fake_port import FakePort  # noqa: E402
 from gui_fixture import close_dashboard  # noqa: E402
 from drivelab_probe import Sample, wrap  # noqa: E402
@@ -903,6 +904,76 @@ class PwmPanelTests(unittest.TestCase):
                 QTest.mouseRelease(target, Qt.LeftButton, pos=point)
                 self.assertTrue(view.autoRangeEnabled()[0])
 
+    def drag(self, chart, dx):
+        view, target = chart.getViewBox(), chart.viewport()
+        point = chart.mapFromScene(view.mapViewToScene(view.viewRect().center()))
+        QTest.mousePress(target, Qt.LeftButton, pos=point)
+        QTest.mouseMove(target, point + QPoint(dx // 2, 0))
+        QTest.mouseMove(target, point + QPoint(dx, 0))
+        QTest.mouseRelease(target, Qt.LeftButton, pos=point + QPoint(dx, 0))
+        return point
+
+    def assert_same_time(self, a, b):
+        for x, y in zip(a.getViewBox().viewRange()[0], b.getViewBox().viewRange()[0]):
+            self.assertAlmostEqual(x, y, places=6)
+
+    def test_speed_and_duty_share_time_window(self):
+        # Review bae5a87: menggeser satu grafik tidak boleh membuat PV dan duty dari waktu berbeda.
+        w = self.win
+        w.resize(1366, 768)
+        w.show()
+        self.connect(FakePort())
+        self.assertTrue(self.pump.until(lambda: len(w.trace) > 20, 2))
+        sv, dv = w.speed_chart.getViewBox(), w.duty_chart.getViewBox()
+        self.drag(w.speed_chart, 60)
+        self.assertFalse(dv.autoRangeEnabled()[0], "duty harus ikut berhenti mengikuti data")
+        self.assert_same_time(w.speed_chart, w.duty_chart)
+        n = len(w.trace)
+        self.assertTrue(self.pump.until(lambda: len(w.trace) > n + 5, 1))
+        self.assert_same_time(w.speed_chart, w.duty_chart)
+        # Klik ganda di duty memulihkan keduanya.
+        point = w.duty_chart.mapFromScene(dv.mapViewToScene(dv.viewRect().center()))
+        QTest.mouseDClick(w.duty_chart.viewport(), Qt.LeftButton, pos=point)
+        QTest.mouseRelease(w.duty_chart.viewport(), Qt.LeftButton, pos=point)
+        self.assertTrue(sv.autoRangeEnabled()[0])
+        self.assertTrue(dv.autoRangeEnabled()[0])
+        # Geser duty, lalu tombol A di grafik kecepatan juga memulihkan keduanya.
+        self.drag(w.duty_chart, 60)
+        self.assert_same_time(w.speed_chart, w.duty_chart)
+        self.assertFalse(sv.autoRangeEnabled()[0])
+        button = w.speed_chart.getPlotItem().autoBtn
+        button.clicked.emit(button)
+        self.assertTrue(sv.autoRangeEnabled()[0])
+        self.assertTrue(dv.autoRangeEnabled()[0])
+
+    def test_zoomed_out_view_follows_when_data_reaches_right_edge(self):
+        # Review bae5a87: zoom-out yang tepi kanannya melewati "sekarang" ikut data lagi
+        # begitu data sampai ke tepi itu, tidak menunggu 30 s riwayat.
+        w = self.win
+        w.resize(1366, 768)
+        w.show()
+        self.connect(FakePort())
+        self.assertTrue(self.pump.until(lambda: len(w.trace) > 20, 2))
+        chart = w.speed_chart
+        view, target = chart.getViewBox(), chart.viewport()
+        point = chart.mapFromScene(view.mapViewToScene(view.viewRect().center()))
+        event = QWheelEvent(QPointF(point), QPointF(target.mapToGlobal(point)),
+                            QPoint(), QPoint(0, -240), Qt.NoButton, Qt.NoModifier,
+                            Qt.ScrollPhase.ScrollUpdate, False)
+        QApplication.sendEvent(target, event)
+        self.assertFalse(view.autoRangeEnabled()[0])
+        self.assertGreater(view.viewRect().right(), w.trace[-1][0])
+        self.assertTrue(self.pump.until(lambda: view.autoRangeEnabled()[0], 3))
+        self.assertTrue(w.duty_chart.getViewBox().autoRangeEnabled()[0])
+
+    def test_chart_help_on_axes_not_plot_area(self):
+        # Review bae5a87: petunjuk tidak boleh menutupi kurva saat kursor diam di grafik.
+        w = self.win
+        for chart in (w.speed_chart, w.duty_chart, w.compare):
+            self.assertEqual(chart.toolTip(), "")
+            self.assertIn(dashboard.CHART_TIP, chart.getAxis("bottom").toolTip())
+        self.assertIn(dashboard.DUTY_TIP, w.duty_chart.getAxis("left").toolTip())
+
     def test_layout_speed_on_top_duty_left_pwm_right(self):
         w = self.win
         w.resize(1366, 768)
@@ -951,6 +1022,36 @@ class PwmPanelTests(unittest.TestCase):
             and w.last_frame.dr == self.port.dr, 2), w.pwm_text)
         self.pump.until(lambda: False, 0.1)                   # frame F berikutnya menggambar ulang
         return w.pwm_text
+
+    def test_stopped_drive_with_active_pin_is_unknown(self):
+        # Review Codex f21bfa0 #1: duty 8 bit sudah 0 tetapi W lama masih menunjukkan pin aktif.
+        w = self.win
+        for dr in (0, 1):
+            w.show_pwm((100, 1000, 20, 0, 5), dr, 0)
+            self.assertIn("ke motor ?", w.pwm_text, dr)
+        w.show_pwm((0, 0, 0, 0, 0), 0, 0)
+        self.assertIn("ke motor 0%", w.pwm_text)
+
+    def test_mismatch_threshold_is_exact_two_points(self):
+        # Review Codex f21bfa0 #2: CW, pin 87,8% → motor 12,2%. Selisih tepat 2 poin tidak "?".
+        w = self.win
+        for u10, unknown in ((103, False), (102, False), (101, True)):
+            w.show_pwm((100, 1000, 878, 1, 224), 0, u10)
+            self.assertEqual("?" in w.pwm_text, unknown, (u10, w.pwm_text))
+        w.show_pwm((100, 1000, 878, 1, 224), 0, 102)
+        self.assertIn("ke motor 12.2%", w.pwm_text)
+
+    def test_stale_wave_cleared_without_new_frames(self):
+        # Review Codex f21bfa0 #4: W berumur > 1 s dihapus walau F juga berhenti.
+        self.connect(FakePort())
+        w = self.win
+        self.wave("W,100,1000,850,1,217", state=1, dr=0, u10=150)
+        self.assertIn("1000 Hz", w.pwm_text)
+        self.port._frame_f = lambda: None                     # F berhenti, koneksi belum putus
+        start = time.monotonic()
+        self.assertTrue(self.pump.until(lambda: "Belum ada data PWM" in w.pwm_text, 1.8), w.pwm_text)
+        self.assertLess(time.monotonic() - start, 1.8)
+        self.assertIsNotNone(w.link, "harus terhapus karena umur W, bukan karena putus")
 
     def test_motor_duty_follows_actual_drive_state(self):
         self.connect(FakePort())

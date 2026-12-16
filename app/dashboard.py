@@ -84,12 +84,14 @@ TABLE = [
 class SignalView(pg.ViewBox):
     """Zoom waktu di bawah kursor. Sumbu kiri tetap mengatur skala nilai."""
 
+    on_reset = None   # klik ganda: bila diisi, dipanggil sebagai ganti enableAutoRange()
+
     def wheelEvent(self, ev, axis=None):
         super().wheelEvent(ev, axis=0 if axis is None else axis)
 
     def mouseClickEvent(self, ev):
         if ev.double() and ev.button() == Qt.LeftButton:
-            self.enableAutoRange()
+            (self.on_reset or self.enableAutoRange)()
             ev.accept()
         else:
             super().mouseClickEvent(ev)
@@ -160,6 +162,7 @@ class Dashboard(QWidget):
         self.event_index = 0
         self.clock = Timeline()
         self.trace = deque(maxlen=1500)
+        self.live_end = None   # waktu sampel terakhir pada gambar sebelumnya
         self.recorder = Recorder(ROOT / "runs", self.meta)
         self.disconnect_file_error = ""
         self.exp = None
@@ -299,7 +302,9 @@ class Dashboard(QWidget):
 
     def chart(self, title, clear=None, clear_tip=""):
         c = pg.PlotWidget(background=style.PLOT_BG, viewBox=SignalView())
-        c.setToolTip(CHART_TIP)
+        # Petunjuk di sumbu saja, supaya tooltip tidak menutupi kurva saat kursor diam di grafik.
+        for side in ("left", "bottom"):
+            c.getAxis(side).setToolTip(CHART_TIP)
         c.setLabel("left", title)
         c.setLabel("bottom", "Waktu MCU (s)")
         c.showGrid(x=True, y=True, alpha=0.15)
@@ -349,11 +354,20 @@ class Dashboard(QWidget):
             chart = self.chart(title, self.clear_live_plot,
                                "Bersihkan sinyal live. Telemetri dan rekaman CSV tidak terpengaruh.")
             if title.startswith("Duty"):
-                chart.setToolTip(DUTY_TIP + "\n" + CHART_TIP)
+                chart.getAxis("left").setToolTip(DUTY_TIP + "\n" + CHART_TIP)
             charts.append(chart)
             for name, color in signals:
                 self.lines.append(chart.plot(name=name, pen=pg.mkPen(color, width=2)))
         self.speed_chart, self.duty_chart = charts
+        # Rentang waktu kedua grafik selalu sama: geser/zoom satu, yang lain ikut. Nilai waktunya
+        # disalin, bukan setXLink, karena setXLink menyejajarkan posisi layar dan Duty hanya selebar
+        # separuh grafik kecepatan.
+        for src, dst in ((self.speed_chart, self.duty_chart), (self.duty_chart, self.speed_chart)):
+            view = src.getViewBox()
+            view.on_reset = self.follow_live
+            view.sigRangeChangedManually.connect(
+                lambda mask, s=view, d=dst.getViewBox(): mask[0] and d.setXRange(*s.viewRange()[0], padding=0))
+            src.getPlotItem().autoBtn.clicked.connect(lambda *_: self.follow_live())
         # Kotak kanan bawah: gelombang PWM pin D3 dari frame W (periode dan high terukur).
         pwm_view = SignalView(defaultPadding=0)
         pwm_view.setMouseEnabled(x=True, y=False)
@@ -460,7 +474,9 @@ class Dashboard(QWidget):
         Level pin dibalik hanya saat DIR HIGH, yaitu CW dengan duty > 0 (mapDrive).
         Saat henti DIR LOW dan PWM 0. "Ke motor" dihitung dari pin terukur dan
         keadaan DIR menurut frame F terbaru. Bila tidak cocok dengan duty F
-        (W dirata-rata 100 ms, misalnya saat ramp), tampilkan "?".
+        (W dirata-rata 100 ms, misalnya saat ramp), tampilkan "?". Selisih dihitung
+        dengan bilangan bulat supaya tepat 2 poin tidak ikut "?". Bila duty 8 bit sudah 0
+        tetapi pin masih aktif, W itu dari sebelum berhenti, jadi juga "?".
         """
         key = (wave, dr, u10)
         if key == self.pwm_shown:
@@ -471,11 +487,14 @@ class Dashboard(QWidget):
             text = "Belum ada data PWM.\nPerlu firmware D2.1 dan koneksi aktif."
         else:
             n, period, high, level, _ = wave
-            pin = 100 * high / period if n else 100 * level
-            dir_high = dr == 0 and (u10 * 255 + 500) // 1000 > 0
-            motor = 100 - pin if dir_high else pin
+            a, b = (high, period) if n else (level, 1)      # fraksi pin HIGH = a/b
+            pin = 100 * a / b
+            duty8 = (u10 * 255 + 500) // 1000
+            if dr == 0 and duty8 > 0:                       # DIR HIGH: level pin terbalik
+                a = b - a
+            motor = 100 * a / b
             shown = f"{motor:.1f}%" if n else f"{motor:.0f}%"
-            if abs(motor - u10 / 10) > 2:
+            if abs(1000 * a - u10 * b) > 20 * b or (duty8 == 0 and a):
                 shown = "? (berubah, tunggu stabil)"
             if n:
                 t, h = period / 1000, high / 1000
@@ -493,10 +512,15 @@ class Dashboard(QWidget):
 
     def clear_live_plot(self):
         self.trace.clear()
+        self.live_end = None
         for line in self.lines:
             line.setData([], [])
+        self.follow_live()
+
+    def follow_live(self, axis=None):
+        """Grafik kecepatan dan duty kembali mengikuti data (axis None = X dan Y)."""
         for chart in (self.speed_chart, self.duty_chart):
-            chart.enableAutoRange()
+            chart.getViewBox().enableAutoRange(axis)
 
     def clear_experiment_plot(self):
         self.compare.clear()
@@ -701,6 +725,7 @@ class Dashboard(QWidget):
         self.last_frame = None
         self.last_state = None
         self.trace.clear()
+        self.live_end = None
         for line in self.lines:
             line.setData([], [])
         self.rpm.setText("—")
@@ -1181,6 +1206,8 @@ class Dashboard(QWidget):
             self.on_frame(row)
         if changed and self.link is link:
             self.refresh_live()
+        elif self.link is link and self.last_frame is not None:
+            self.refresh_pwm()   # umur W tetap diperiksa walau F berhenti
         if self.link is link:
             self.check_events(link)
 
@@ -1251,6 +1278,11 @@ class Dashboard(QWidget):
                 return
             self.drain(exp)
 
+    def refresh_pwm(self):
+        r, link = self.last_frame, self.link
+        fresh = link is not None and getattr(link, "wave", None) and time.monotonic() - link.wave_at < 1
+        self.show_pwm(link.wave if fresh else None, r.dr, r.u10)
+
     def refresh_live(self):
         r = self.last_frame
         if r is None:
@@ -1258,15 +1290,19 @@ class Dashboard(QWidget):
         t, pv, sp, u = np.array(self.trace).T
         for line, data in zip(self.lines, (pv, sp, u)):
             line.setData(t, data)
-        # Bila seluruh rentang yang digeser sudah keluar dari riwayat 30 s, ikuti data lagi.
-        if len(self.trace) == self.trace.maxlen:
-            for chart in (self.speed_chart, self.duty_chart):
-                if chart.getViewBox().viewRect().right() < t[0]:
-                    chart.enableAutoRange()
+        # Ikuti data lagi bila seluruh rentang yang digeser sudah keluar dari riwayat 30 s, atau
+        # bila tampilan hasil zoom-out (tepi kanan melewati sampel terakhir) kini terlewati data.
+        full = len(self.trace) == self.trace.maxlen
+        for chart in (self.speed_chart, self.duty_chart):
+            view = chart.getViewBox()
+            right = view.viewRect().right()
+            if full and right < t[0]:
+                self.follow_live()
+            elif not view.autoRangeEnabled()[0] and self.live_end is not None and self.live_end <= right < t[-1]:
+                self.follow_live(pg.ViewBox.XAxis)
+        self.live_end = t[-1]
         self.set_running(r.st in (1, 2, 3) or self.start_pending or self.stop_pending or self.exp is not None)
-        link = self.link
-        fresh = link is not None and getattr(link, "wave", None) and time.monotonic() - link.wave_at < 1
-        self.show_pwm(link.wave if fresh else None, r.dr, r.u10)
+        self.refresh_pwm()
         self.rpm.setText(f"{r.rpm10 / 10:.1f} RPM")
         self.power.setText(f"Duty {r.u10 / 10:.1f}%  ·  {r.v_mV / 1000:.2f} V  ·  {r.i_mA} mA")
         fault = self.link.status.get("fault", "0") if self.link else "0"
