@@ -15,8 +15,9 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
-from dashboard import TABLE, Dashboard, QApplication  # noqa: E402
+from dashboard import TABLE, QApplication  # noqa: E402
 from experiment import Experiment  # noqa: E402
+from gui_fixture import dashboard_window  # noqa: E402
 
 RUNS = [
     ROOT / "tests" / "data" / "20261211-145131-079257_BENCH.csv",
@@ -37,14 +38,12 @@ def column(key):
 
 def main():
     app = QApplication.instance() or QApplication([])  # noqa: F841
-    win = Dashboard()
     sent = []
     def send(cmds, on_ok):
         sent.extend(c[0] for c in cmds)
         on_ok()
 
-    with tempfile.TemporaryDirectory() as tmp:
-        win.output = Path(tmp)
+    with tempfile.TemporaryDirectory() as tmp, dashboard_window(tmp) as win:
         exp = Experiment("BENCH", send, win.recorder, mode=0, base=1000,
                          step=2500, ub=50, us=150, hold=6, pid=0, factor=2, tf=0.06, aw=True,
                          limit=15.0)
@@ -79,7 +78,6 @@ def main():
         assert win.table.item(2, 0).text() == "OL rerata"
         assert "±" in win.table.item(2, column("rpm_final")).text()
         assert "IAE" not in win.result.toPlainText(), "metrik error tidak ditampilkan untuk OL"
-        win.close()
     print("PASS tabel metrik terisi per ulangan Benchmark")
 
 

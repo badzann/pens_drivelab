@@ -11,7 +11,8 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from dashboard import QApplication, Dashboard
+from dashboard import QApplication
+from gui_fixture import dashboard_window
 
 
 def main(binary):
@@ -19,10 +20,8 @@ def main(binary):
     master, slave = pty.openpty()
     tty.setraw(slave)
     proc = subprocess.Popen([binary], stdin=master, stdout=master)
-    win = Dashboard()
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            win.output = Path(tmp)
+        with tempfile.TemporaryDirectory() as tmp, dashboard_window(tmp) as win:
             win.port.setCurrentText(os.ttyname(slave))
             win.connect_port()
 
@@ -46,7 +45,6 @@ def main(binary):
             assert win.path.stat().st_size > 1000
             print("PASS pyserial PTY → Qt → DIR/START/reverse/STOP/IDLE → CSV")
     finally:
-        win.disconnect()
         proc.terminate()
         proc.wait()
         os.close(master)

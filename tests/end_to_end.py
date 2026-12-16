@@ -6,15 +6,14 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from dashboard import QApplication, Dashboard, QMessageBox, open_port
+from dashboard import QApplication, QMessageBox, open_port
+from gui_fixture import dashboard_window
 
 
 def main(binary, kind):
     app = QApplication([])
-    win = Dashboard()
-    win.show()
-    with tempfile.TemporaryDirectory() as tmp:
-        win.output = Path(tmp)
+    with tempfile.TemporaryDirectory() as tmp, dashboard_window(tmp) as win:
+        win.show()
         win.attach(lambda: open_port("exec:" + binary))
 
         def wait(fn, seconds):
@@ -75,7 +74,6 @@ def main(binary, kind):
         else:
             assert len(list(win.output.glob("*.metrics.json"))) == 3, win.note.text()
         print(kind, win.result.toPlainText(), flush=True)
-        win.disconnect()
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dashboard import Dashboard, QApplication, QMessageBox, single_instance  # noqa: E402
 from fake_port import FakePort  # noqa: E402
+from gui_fixture import close_dashboard  # noqa: E402
 from drivelab_probe import Sample, wrap  # noqa: E402
 from test_worker import Pump, app  # noqa: E402,F401
 
@@ -31,7 +32,7 @@ class DashboardTests(unittest.TestCase):
         self.pump = Pump()
 
     def tearDown(self):
-        self.win.close()
+        close_dashboard(self.win)
         self.root.stop()
         self.tmp.cleanup()
 
@@ -1100,7 +1101,7 @@ class PortDetectionTests(unittest.TestCase):
         self.win.output = Path(self.tmp.name)
 
     def tearDown(self):
-        self.win.close()
+        close_dashboard(self.win)
         self.root.stop()
         self.patch.stop()
         self.tmp.cleanup()
