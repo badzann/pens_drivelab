@@ -61,6 +61,8 @@ from timeline import Timeline  # noqa: E402
 FAULTS = ["—", "COMM", "OVERSPEED", "STALL", "OVERCURRENT", "UNDERVOLT", "OVERVOLT",
           "ENC_SIGN", "REV_TIMEOUT", "OVERRUN"]
 OL_NA = "Tidak berlaku untuk OL: OL dikendalikan duty, bukan target RPM."
+CHART_TIP = ("Tarik untuk menggeser. Gulir di grafik untuk zoom waktu atau di sumbu kiri "
+             "untuk zoom nilai. Klik dua kali untuk kembali otomatis.")
 DUTY_TIP = ("Duty = perintah kontroler ke motor, per tick 20 ms. Level pin D3 bisa terbalik: "
             "saat CW pin bernilai 100% − duty. Gelombang pin yang terukur ada di panel PWM.")
 PWM_TIP = ("Gelombang pin D3 diukur firmware D2.1 dari tepi naik/turun, rata-rata tiap 100 ms. "
@@ -77,6 +79,20 @@ TABLE = [
     ("IAE", "IAE", "Integral |error| 0–8 s; error dalam satuan duty (RPM/40)."),
     ("TV duty", "TV_pct", "Total variasi duty 0–8 s: jumlah |perubahan duty| dalam %."),
 ]
+
+
+class SignalView(pg.ViewBox):
+    """Zoom waktu di bawah kursor. Sumbu kiri tetap mengatur skala nilai."""
+
+    def wheelEvent(self, ev, axis=None):
+        super().wheelEvent(ev, axis=0 if axis is None else axis)
+
+    def mouseClickEvent(self, ev):
+        if ev.double() and ev.button() == Qt.LeftButton:
+            self.enableAutoRange()
+            ev.accept()
+        else:
+            super().mouseClickEvent(ev)
 
 
 class Spin(QDoubleSpinBox):
@@ -264,7 +280,7 @@ class Dashboard(QWidget):
         self.clearbtn.setToolTip("Hapus fault. Hanya diterima saat motor berhenti dan penyebabnya hilang.")
         self.recbtn = self.button(row, "Rekam CSV", self.toggle_record)
         self.recbtn.setToolTip("Rekam telemetri ke folder runs (CSV + JSON).")
-        self.zerobtn = self.button(outer, "Kalibrasi nol arus", self.calibrate_current)
+        self.zerobtn = self.button(outer, "Kalibrasi Arus", self.calibrate_current)
         self.zerobtn.setToolTip("Saat IDLE dan poros diam: ukur arus 1 s, geser IOFF supaya arus terbaca 0, "
                                 "kirim CAL IOFF, lalu simpan ke calibration.json.")
         outer.addStretch(1)
@@ -282,7 +298,8 @@ class Dashboard(QWidget):
         return box
 
     def chart(self, title, clear=None, clear_tip=""):
-        c = pg.PlotWidget(background=style.PLOT_BG)
+        c = pg.PlotWidget(background=style.PLOT_BG, viewBox=SignalView())
+        c.setToolTip(CHART_TIP)
         c.setLabel("left", title)
         c.setLabel("bottom", "Waktu MCU (s)")
         c.showGrid(x=True, y=True, alpha=0.15)
@@ -332,25 +349,22 @@ class Dashboard(QWidget):
             chart = self.chart(title, self.clear_live_plot,
                                "Bersihkan sinyal live. Telemetri dan rekaman CSV tidak terpengaruh.")
             if title.startswith("Duty"):
-                chart.setToolTip(DUTY_TIP)
+                chart.setToolTip(DUTY_TIP + "\n" + CHART_TIP)
             charts.append(chart)
             for name, color in signals:
                 self.lines.append(chart.plot(name=name, pen=pg.mkPen(color, width=2)))
         self.speed_chart, self.duty_chart = charts
         # Kotak kanan bawah: gelombang PWM pin D3 dari frame W (periode dan high terukur).
-        self.pwm_chart = pg.PlotWidget(background=style.PLOT_BG)
-        self.pwm_chart.setLabel("left", "Level pin D3")
+        pwm_view = SignalView(defaultPadding=0)
+        pwm_view.setMouseEnabled(x=True, y=False)
+        pwm_view.setLimits(yMin=-0.12, yMax=1.12, minYRange=1.24)
+        pwm_view.setRange(xRange=(0, 3), yRange=(-0.12, 1.12), padding=0, disableAutoRange=False)
+        self.pwm_chart = pg.PlotWidget(background=style.PLOT_BG, viewBox=pwm_view)
+        self.pwm_chart.setLabel("left", "PWM")
         self.pwm_chart.setLabel("bottom", "Waktu (ms)")
         self.pwm_chart.showGrid(x=True, y=True, alpha=0.15)
-        self.pwm_chart.setYRange(-0.1, 1.7, padding=0)   # ruang di atas HIGH untuk teks
         self.pwm_chart.getAxis("left").setTicks([[(0, "LOW"), (1, "HIGH")]])
-        self.pwm_chart.setMouseEnabled(x=False, y=False)
-        self.pwm_chart.setToolTip(PWM_TIP)
         self.pwm_curve = self.pwm_chart.plot(pen=pg.mkPen("#8eb3f8", width=2))
-        # Teks di dalam area plot (koordinat piksel ViewBox) supaya tidak melebarkan kotak.
-        self.pwm_label = pg.TextItem(color=style.MUTED, anchor=(0, 0))
-        self.pwm_label.setParentItem(self.pwm_chart.getPlotItem().getViewBox())
-        self.pwm_label.setPos(6, 4)
         self.pwm_text = ""
         self.pwm_shown = None
         self.show_pwm(None)
@@ -454,7 +468,6 @@ class Dashboard(QWidget):
         self.pwm_shown = key
         if wave is None:
             self.pwm_curve.setData([], [])
-            self.pwm_chart.setXRange(0, 3, padding=0)
             text = "Belum ada data PWM.\nPerlu firmware D2.1 dan koneksi aktif."
         else:
             n, period, high, level, _ = wave
@@ -475,17 +488,19 @@ class Dashboard(QWidget):
                 text = (f"PWM diam: pin {'HIGH' if level else 'LOW'} terus\n"
                         f"duty pin {pin:.0f}% · ke motor {shown}")
             self.pwm_curve.setData(x, y)
-            self.pwm_chart.setXRange(0, x[-1] or 3, padding=0)
         self.pwm_text = text
-        self.pwm_label.setText(text)
+        self.pwm_chart.setToolTip(text + "\n\n" + PWM_TIP)
 
     def clear_live_plot(self):
         self.trace.clear()
         for line in self.lines:
             line.setData([], [])
+        for chart in (self.speed_chart, self.duty_chart):
+            chart.enableAutoRange()
 
     def clear_experiment_plot(self):
         self.compare.clear()
+        self.compare.enableAutoRange()
 
     # ------------------------------------------------------------ umpan balik
     def notify(self, text, level="info"):
@@ -640,7 +655,8 @@ class Dashboard(QWidget):
         while not self.link.fq.empty():
             self.link.fq.get_nowait()
         self.clock = Timeline()
-        self.trace.clear()
+        self.clear_live_plot()
+        self.pwm_chart.enableAutoRange()
         self.last_frame = None
         self.last_state = None
         self.last_rx = time.monotonic()
@@ -895,7 +911,7 @@ class Dashboard(QWidget):
 
     def zero_frame(self, r):
         if r.st != 0 or r.u10 or abs(r.rpm10) >= 300:
-            self.finish_zero("Kalibrasi nol arus dibatalkan: motor bergerak. Tunggu IDLE lalu ulangi.")
+            self.finish_zero("Kalibrasi Arus dibatalkan karena motor bergerak. Tunggu IDLE lalu ulangi.")
             return
         self.zero_samples.append(r.i_mA)
         if len(self.zero_samples) < ZERO_FRAMES:
@@ -1242,6 +1258,11 @@ class Dashboard(QWidget):
         t, pv, sp, u = np.array(self.trace).T
         for line, data in zip(self.lines, (pv, sp, u)):
             line.setData(t, data)
+        # Bila seluruh rentang yang digeser sudah keluar dari riwayat 30 s, ikuti data lagi.
+        if len(self.trace) == self.trace.maxlen:
+            for chart in (self.speed_chart, self.duty_chart):
+                if chart.getViewBox().viewRect().right() < t[0]:
+                    chart.enableAutoRange()
         self.set_running(r.st in (1, 2, 3) or self.start_pending or self.stop_pending or self.exp is not None)
         link = self.link
         fresh = link is not None and getattr(link, "wave", None) and time.monotonic() - link.wave_at < 1

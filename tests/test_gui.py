@@ -11,6 +11,11 @@ from datetime import datetime
 from unittest.mock import Mock, patch
 from pathlib import Path
 
+import pyqtgraph as pg
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtTest import QTest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -852,6 +857,52 @@ class DashboardTests(unittest.TestCase):
 class PwmPanelTests(unittest.TestCase):
     setUp, tearDown, connect = DashboardTests.setUp, DashboardTests.tearDown, DashboardTests.connect
 
+    def test_pwm_caption_and_calibration_button(self):
+        w = self.win
+        self.assertEqual(w.zerobtn.text(), "Kalibrasi Arus")
+        self.assertEqual(w.pwm_chart.getAxis("left").labelText, "PWM")
+        for wave in (None, (100, 1000, 850, 1, 217)):
+            w.show_pwm(wave, 0, 150)
+            self.assertIn(w.pwm_text, w.pwm_chart.toolTip())
+            self.assertFalse(any(isinstance(item, pg.TextItem)
+                                 for item in w.pwm_chart.getViewBox().childItems()))
+
+    def test_pan_zoom_and_return_to_live(self):
+        w = self.win
+        w.resize(1366, 768)
+        w.show()
+        self.connect(FakePort())
+        self.assertTrue(self.pump.until(lambda: len(w.trace) > 10, 2))
+        self.wave("W,100,1000,850,1,217", state=1, dr=0, u10=150)
+        QApplication.processEvents()
+        for chart in (w.speed_chart, w.duty_chart, w.pwm_chart):
+            with self.subTest(chart=chart.getAxis("left").labelText):
+                view, target = chart.getViewBox(), chart.viewport()
+                point = chart.mapFromScene(view.mapViewToScene(view.viewRect().center()))
+                before = view.viewRect()
+                event = QWheelEvent(QPointF(point), QPointF(target.mapToGlobal(point)),
+                                    QPoint(), QPoint(0, 120), Qt.NoButton, Qt.NoModifier,
+                                    Qt.ScrollPhase.ScrollUpdate, False)
+                QApplication.sendEvent(target, event)
+                zoomed = view.viewRect()
+                self.assertLess(zoomed.width(), before.width())
+                self.assertAlmostEqual(zoomed.height(), before.height())
+                QTest.mousePress(target, Qt.LeftButton, pos=point)
+                QTest.mouseMove(target, point + QPoint(20, 0))
+                QTest.mouseMove(target, point + QPoint(40, 0))
+                QTest.mouseRelease(target, Qt.LeftButton, pos=point + QPoint(40, 0))
+                shifted = view.viewRange()[0]
+                self.assertLess(shifted[0], zoomed.left())
+                if chart is w.pwm_chart:
+                    self.wave("W,99,999,840,1,214", u10=160)
+                else:
+                    n = len(w.trace)
+                    self.assertTrue(self.pump.until(lambda: len(w.trace) > n, 1))
+                self.assertEqual(view.viewRange()[0], shifted)
+                QTest.mouseDClick(target, Qt.LeftButton, pos=point)
+                QTest.mouseRelease(target, Qt.LeftButton, pos=point)
+                self.assertTrue(view.autoRangeEnabled()[0])
+
     def test_layout_speed_on_top_duty_left_pwm_right(self):
         w = self.win
         w.resize(1366, 768)
@@ -869,7 +920,8 @@ class PwmPanelTests(unittest.TestCase):
         self.assertIn("Belum ada data PWM", w.pwm_text)
         self.port.state, self.port.u10 = 1, 850              # CW 85%: pin = 255 − duty
         self.port._push("W,100,1000,150,0,38")
-        self.assertTrue(self.pump.until(lambda: "1000 Hz" in w.pwm_text, 2), w.pwm_text)
+        self.assertTrue(self.pump.until(lambda: "ke motor 85.0%" in w.pwm_text, 2), w.pwm_text)
+        self.assertIn("1000 Hz", w.pwm_text)
         x, y = w.pwm_curve.getData()
         self.assertAlmostEqual(x[-1], 3.0)                      # tiga periode, sumbu dalam ms
         self.assertEqual(list(y[:4]), [1, 1, 0, 0])
@@ -879,7 +931,8 @@ class PwmPanelTests(unittest.TestCase):
         self.assertIn("ke motor 85.0%", w.pwm_text)             # CW: level pin dibalik
         self.port.dr, self.port.u10 = 1, 1000                # CCW 100%: pin HIGH terus
         self.port._push("W,0,0,0,1,255")
-        self.assertTrue(self.pump.until(lambda: "diam" in w.pwm_text, 2), w.pwm_text)
+        self.assertTrue(self.pump.until(lambda: "ke motor 100%" in w.pwm_text, 2), w.pwm_text)
+        self.assertIn("diam", w.pwm_text)
         self.assertIn("HIGH", w.pwm_text)
         self.assertIn("ke motor 100%", w.pwm_text)
         x, y = w.pwm_curve.getData()
@@ -936,7 +989,7 @@ class CurrentZeroTests(unittest.TestCase):
         self.assertEqual(w.calibration["IOFF"], 1616.75)
         self.assertEqual(w.note.property("level"), "ok")
         self.assertIn("1616.75", w.note.text())
-        self.assertEqual(w.zerobtn.text(), "Kalibrasi nol arus", "label kembali normal")
+        self.assertEqual(w.zerobtn.text(), "Kalibrasi Arus", "label kembali normal")
 
     def test_zero_uses_existing_calibration(self):
         w = self.win
@@ -966,7 +1019,7 @@ class CurrentZeroTests(unittest.TestCase):
         w.zerobtn.click()
         w.disconnect()
         self.assertTrue(self.pump.until(lambda: w.link is None and w.zero_samples is None, 2))
-        self.assertEqual(w.zerobtn.text(), "Kalibrasi nol arus")
+        self.assertEqual(w.zerobtn.text(), "Kalibrasi Arus")
 
     def test_zero_requires_idle(self):
         w = self.win
