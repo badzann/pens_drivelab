@@ -183,8 +183,12 @@ class WorkerTests(unittest.TestCase):
     def test_wrong_firmware_refused(self):
         self.worker.open(lambda: FakePort(ident="I,PDL,1,D1.0,1,0,800,3500,4000,20"), {})
         self.assertTrue(self.pump.until(lambda: self.down, 5))
-        self.assertIn("D2.0", self.down[-1])
+        self.assertIn("D2.1", self.down[-1])
         self.assertIsNone(self.worker.link)
+
+    def test_firmware_d21_accepted(self):
+        self.worker.open(lambda: FakePort(ident="I,PDL,1,D2.1,1,0,800,3500,4000,20"), {})
+        self.assertTrue(self.pump.until(lambda: self.worker.link is not None, 5), self.down)
 
 
 if __name__ == "__main__":

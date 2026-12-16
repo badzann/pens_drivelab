@@ -131,6 +131,9 @@ class Dashboard(QWidget):
         self.link = None
         self.connecting = False
         self.calibration = {}
+        self.confirmed_umax = TESTED_UMAX
+        self.skipped_umax = False
+        self.limit_box = None
         self.clock = Timeline()
         self.trace = deque(maxlen=1500)
         self.recorder = Recorder(ROOT / "runs", self.meta)
@@ -568,6 +571,7 @@ class Dashboard(QWidget):
             self.notify("Terhubung. Siap menerima telemetri.", "ok")
 
     def disconnect(self, reason=""):
+        self.close_limit_box()
         self.exp = None
         self.proposal = None
         self.link = None
@@ -583,6 +587,7 @@ class Dashboard(QWidget):
             self.set_busy(self.connbtn, False)
         self.connecting = False
         self.link = None
+        self.close_limit_box()
         self.exp = None
         self.proposal = None
         self.start_pending = False
@@ -615,16 +620,19 @@ class Dashboard(QWidget):
         if self.exp:
             raise ValueError("Eksperimen sedang berjalan.")
 
+    @staticmethod
+    def limit_question(umax):
+        return (f"Batas duty {umax / 10:g}% melebihi batas teruji 15%.\n"
+                "Arus motor belum diukur. Motor bisa melampaui ambang OVERSPEED "
+                "(bawaan 4025 RPM).\n\nLanjutkan?")
+
     def confirm_limit(self, umax):
         if umax <= self.confirmed_umax:
             return True
         link = self.link
         epoch = link.epoch
         answer = QMessageBox.question(
-            self, "Konfirmasi batas duty",
-            f"Batas duty {umax / 10:g}% melebihi batas teruji 15%.\n"
-            "Arus motor belum diukur. Motor bisa melampaui ambang OVERSPEED "
-            "(bawaan 4025 RPM).\n\nLanjutkan?",
+            self, "Konfirmasi batas duty", self.limit_question(umax),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         # Qt tetap memproses telemetri dan putus koneksi selama dialog terbuka.
         if self.link is not link or link.epoch != epoch or not link.alive:
@@ -636,6 +644,44 @@ class Dashboard(QWidget):
         self.confirmed_umax = umax
         return True
 
+    def ask_limit_running(self, umax):
+        """Konfirmasi saat motor berputar: dialog non-modal agar STOP tetap bisa ditekan."""
+        if self.limit_box is not None:
+            self.limit_box.raise_()
+            self.limit_box.activateWindow()
+            return
+        link, epoch = self.link, self.link.epoch
+        box = QMessageBox(QMessageBox.Question, "Konfirmasi batas duty", self.limit_question(umax),
+                          QMessageBox.Yes | QMessageBox.No, self)
+        box.setDefaultButton(QMessageBox.No)
+        box.setWindowModality(Qt.NonModal)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+
+        def answered(button):
+            if self.limit_box is not box:
+                return                      # sudah dibatalkan oleh STOP atau putus koneksi
+            self.limit_box = None
+            if self.link is not link or link.epoch != epoch or not link.alive:
+                return
+            if box.standardButton(button) != QMessageBox.Yes:
+                self.notify("Dibatalkan. Batas duty dan perintah tidak dikirim.", "warn")
+                return
+            self.confirmed_umax = umax
+            try:
+                self.apply()
+            except Exception as exc:
+                self.notify(str(exc), "error")
+
+        box.buttonClicked.connect(answered)
+        self.limit_box = box
+        box.show()
+        self.notify("Konfirmasi batas duty di jendela dialog. Motor tetap berjalan, STOP tetap aktif.", "warn")
+
+    def close_limit_box(self):
+        box, self.limit_box = self.limit_box, None
+        if box is not None:
+            box.close()
+
     def control_commands(self):
         if self.exp:
             raise ValueError("Parameter terkunci selama eksperimen.")
@@ -646,7 +692,11 @@ class Dashboard(QWidget):
         umax = round(self.limit.value() * 10)
         if idle and not self.confirm_limit(umax):
             return None
-        cmds = [("CAL", "UMAX", umax)] if idle else []
+        if not idle and umax > self.confirmed_umax:
+            self.ask_limit_running(umax)
+            return None
+        # D2.1 menerima CAL UMAX saat IDLE dan RUNNING. Batas selalu dikirim lebih dulu.
+        cmds = [("CAL", "UMAX", umax)]
         cmds += [("GAINS", *[f"{g.value():.4f}" for g in self.gains]),
                  ("TF", int(self.tf.value())), ("AW", int(self.aw.currentIndex() == 0)),
                  ("SP", int(self.sp.value())), ("MODE", mode), ("DIR", self.direction.currentIndex())]
@@ -661,12 +711,18 @@ class Dashboard(QWidget):
             return
         mode = self.mode.currentIndex()
         target = f"PWM {self.pwm.value():g}%" if not mode else f"SP {int(self.sp.value())} RPM"
-        summary = f"{MODES[mode]} · {('CW', 'CCW')[self.direction.currentIndex()]} · {target}"
-        if cmds[0][0] == "CAL":  # batas duty hanya dikirim saat IDLE
-            summary += f" · batas {self.limit.value():g}%"
+        summary = (f"{MODES[mode]} · {('CW', 'CCW')[self.direction.currentIndex()]} · {target}"
+                   f" · batas {self.limit.value():g}%")
+
+        def rejected(message, failure):
+            if failure == ("rejected", "CAL"):
+                message += (". Batas duty tidak diterima saat ini, tidak ada perintah lain yang dikirim. "
+                            "Firmware D2.0 hanya menerimanya saat IDLE: upload D2.1, atau STOP lalu Terapkan.")
+            self.notify(message, "error")
+
         # Jam membuat tiap penerapan terlihat baru, walau parameternya sama.
         self.send("apply", cmds, self.applybtn, lambda: self.notify(
-            f"Kontrol diterapkan {time.strftime('%H:%M:%S')}: {summary}.", "ok"))
+            f"Kontrol diterapkan {time.strftime('%H:%M:%S')}: {summary}.", "ok"), rejected)
         self.notify("Mengirim parameter kontrol…")
 
     def toggle_run(self):
@@ -705,6 +761,7 @@ class Dashboard(QWidget):
 
     def stop(self):
         self.require_link()
+        self.close_limit_box()
         if self.stop_pending and any(tag.startswith("stop#") for tag in self.pending):
             return
         if self.exp is not None:
@@ -1040,6 +1097,7 @@ class Dashboard(QWidget):
 
     def closeEvent(self, event):
         self.port_timer.stop()
+        self.close_limit_box()
         self.exp = None
         if self.link:
             self.worker.close("")

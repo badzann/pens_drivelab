@@ -19,7 +19,8 @@ from PySide6.QtCore import QObject, Signal
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from drivelab_probe import Link, ACK_NAMES, CommandCancelled  # noqa: E402
 
-FIRMWARE = ["PDL", "1", "D2.0"]
+FIRMWARE = ["PDL", "1"]
+VERSIONS = ("D2.0", "D2.1")  # D2.1: CAL UMAX juga diterima saat RUNNING
 STOP_LOST = "STOP tidak di-ack. Matikan catu 24 V dan periksa kabel USB."
 
 
@@ -107,8 +108,8 @@ class SerialWorker(QObject):
             deadline = time.monotonic() + 1
             while (not link.status or not link.ident) and time.monotonic() < deadline:
                 time.sleep(0.01)
-            if not link.ident or link.ident[:3] != FIRMWARE:
-                raise RuntimeError("Upload firmware DriveLab D2.0.")
+            if not link.ident or link.ident[:2] != FIRMWARE or link.ident[2:3] not in [[v] for v in VERSIONS]:
+                raise RuntimeError("Upload firmware DriveLab D2.1.")
             if not link.status:
                 raise RuntimeError("Status firmware belum diterima.")
         except Exception as exc:

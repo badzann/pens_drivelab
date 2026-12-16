@@ -5,7 +5,7 @@ Kontrol kecepatan motor DC loop tertutup. Firmware PID di Arduino Due, aplikasi 
 Rincian lengkap ada di `RINGKASAN_PROYEK.md`. Kalau ringkasan berbeda dengan kode, yang benar adalah kode.
 
 ## Status saat ini
-- Firmware D2.0 dan protokol v1 **dibekukan**. Jangan diubah tanpa izin eksplisit.
+- Firmware D2.1 dan protokol v1 **dibekukan**. Jangan diubah tanpa izin eksplisit. D2.1 = D2.0 + `CAL UMAX` saat RUNNING (izin Haekal 16-12-2026).
 - Rebuild desktop B1–B4 sudah diterapkan. B5–B8 lulus uji PC dan review. B9 menyelaraskan dokumentasi dengan kode `31e34ed` (isi identik dengan B8). Bukti lab C1 berasal dari B6.
 
 ## Struktur

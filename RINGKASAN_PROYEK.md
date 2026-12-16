@@ -87,6 +87,8 @@ Build firmware memakai `arduino:sam@1.6.12`, Encoder@1.4.4, dan LiquidCrystal@1.
 
 ## 4. Firmware D2.0
 
+D2.1 (16-12-2026, izin Haekal) sama dengan D2.0, kecuali `CAL UMAX` juga diterima saat RUNNING. Batas yang turun langsung memotong duty.
+
 ### 4.1 Penjadwalan (`DriveLab.ino`)
 - `loop()` menjalankan `controlTick()` kalau `micros() >= nextTickUs` (Ts = 20 ms), lalu `pollSerial()` (maksimal 64 byte per iterasi), `sendOne()`, dan `localUI()`.
 - Tick yang terlambat lebih dari 10 ms dihitung overrun (`ovr`). Keterlambatan maksimum disimpan di `tmaxUs`. Kalau ada tick yang terlewat, jadwal disinkronkan ulang.
@@ -153,7 +155,7 @@ Syarat `CLEAR`: u = 0, \|rpm\| < 30, dan penyebab fault sudah tidak aktif (OVERS
 |---|---|
 | **F** (50 Hz, 13 field) | `seq,t_us,st,md,dr,sp,rpm10,pv10,dcnt,u10,v_mV,i_mA,fl` |
 | **S** (21 field) | `seq,uptime_ms,st,fault,md,dr,auth,kp,ki,kd,tf_ms,spr,aw,sp_max,rpm_ref,cpr,tmax_us,ovr,drop,rxerr,boot_id` |
-| **I** | `PDL,1,D2.0,bootId,micros,cpr,SP_MAX(3500),RPM_REF(4000),Ts_ms(20)` |
+| **I** | `PDL,1,D2.1,bootId,micros,cpr,SP_MAX(3500),RPM_REF(4000),Ts_ms(20)` |
 | **A** | `id,OK|ERR,code[,detail]` |
 | **E** | `seq,STATE,<n>` / `seq,FAULT,<nama>` / `seq,BOOT,<bootId>` / `seq,PARAM,L` |
 
@@ -197,7 +199,7 @@ Bit `fl`:
 | DIR 0\|1 | Saat RUNNING menjadi REVERSING. Saat IDLE hanya kalau \|rpm\| < 30 | |
 | PWM ‰ | 0..limit, hanya mode OL | |
 | CLEAR | Lihat syarat di 4.4 | |
-| CAL k v | Hanya saat IDLE: UMAX 0..1000 ‰, ILIM 0..50000 mA, CPR 100..20000, ESIGN ±1, VK 1..50, IOFF 0..3300 mV, ISENS 10..1000 mV/A, OVS 500..6000 RPM | Volatil (hilang saat reset) |
+| CAL k v | Hanya saat IDLE, kecuali UMAX yang juga diterima saat RUNNING (D2.1): UMAX 0..1000 ‰, ILIM 0..50000 mA, CPR 100..20000, ESIGN ±1, VK 1..50, IOFF 0..3300 mV, ISENS 10..1000 mV/A, OVS 500..6000 RPM | Volatil (hilang saat reset) |
 
 Aturan akses:
 - HELLO, BYE, GET, STOP, dan ABORT selalu diterima.
@@ -222,7 +224,7 @@ Kode ack: 0 OK, 2 UNKNOWN_VERB, 3 BAD_ARG, 4 OUT_OF_RANGE, 5 WRONG_STATE, 6 LOCK
 
 `app/serial_worker.py:26–184` menjalankan koneksi dan batch perintah pada thread terpisah. GUI menerima sinyal Qt `linkUp`, `linkDown` dan `done(tag, ok, pesan, kegagalan)`. Kegagalan membawa jenis dan nama perintah jika tersedia. STOP, ABORT dan penutupan koneksi diprioritaskan, membangunkan penunggu ACK dan membatalkan antrean biasa. START yang masih mengantre tidak dijalankan setelah STOP. Perintah yang sudah terkirim tetap perlu dihentikan di firmware.
 
-Saat tersambung, Link menunggu I hingga 3 detik, mengirim HELLO 1, mengaktifkan H dan mengirim CAL dari `calibration.json` bila tersedia. Worker meminta status dan memeriksa identitas D2.0 serta protokol. Dashboard mengosongkan antrean F awal dan memulai Timeline baru (`app/dashboard.py:507–529`). Kalibrasi bersifat volatil.
+Saat tersambung, Link menunggu I hingga 3 detik, mengirim HELLO 1, mengaktifkan H dan mengirim CAL dari `calibration.json` bila tersedia. Worker meminta status dan memeriksa identitas D2.0/D2.1 serta protokol. Dashboard mengosongkan antrean F awal dan memulai Timeline baru (`app/dashboard.py:507–529`). Kalibrasi bersifat volatil.
 
 CLI menyediakan `shell`, `log` dan `static` (kurva naik/turun dan `_summary.csv`). Tutup koneksi GUI sebelum memakai port yang sama. `exec:` hanya untuk fixture pengujian.
 
@@ -235,7 +237,7 @@ CLI menyediakan `shell`, `log` dan `static` (kurva naik/turun dan `_summary.csv`
 - `app/dashboard.py:975–993` memakai `QLockFile` pada `pens_drivelab.lock` di direktori sementara Qt. Saat berganti versi, tutup dashboard lama lalu buka `Mulai.cmd` lagi.
 - `app/dashboard.py:174–254` menampilkan status dan pembacaan RPM bertanda, duty, V serta mA. Blok kiri berisi Gerak, Batas dan Kontroler. Isian bisa digulir. Pilihan port, **Hubungkan/Putuskan**, **START/STOP**, **Terapkan kontrol**, **Clear fault** dan **Rekam CSV** tetap di luar area gulir.
 - Nilai awal formulir meliputi SP 450 RPM, PWM OL 10%, batas 15%, Kp 0,5, Ki dan Kd nol, filter D 60 ms dan anti-windup ON. Saat terhubung, mode, arah, gain, filter dan AW mengikuti status S. Isian yang tidak berlaku untuk mode aktif dinonaktifkan.
-- `app/dashboard.py:570–669` memeriksa IDLE dan |RPM| < 30 untuk START. **Terapkan kontrol** mengirim CAL UMAX saat IDLE, lalu GAINS, TF, AW, SP, MODE, DIR dan PWM untuk OL. START mengirim pengaturan dulu. STOP membatalkan eksperimen. Rekaman manual tetap berjalan hingga **Selesai merekam**, putus, gagal atau aplikasi ditutup.
+- `app/dashboard.py:570–669` memeriksa IDLE dan |RPM| < 30 untuk START. **Terapkan kontrol** selalu mengirim CAL UMAX lebih dulu (saat RUNNING butuh D2.1; kenaikan di atas batas terkonfirmasi memakai dialog non-modal), lalu GAINS, TF, AW, SP, MODE, DIR dan PWM untuk OL. START mengirim pengaturan dulu. STOP membatalkan eksperimen. Rekaman manual tetap berjalan hingga **Selesai merekam**, putus, gagal atau aplikasi ditutup.
 - `app/dashboard.py:277–382, 400–408` menampilkan tab **Live** (PV/SP dan duty efektif `u10/10`) dan **Eksperimen**. Ikon hapus muncul saat kursor di atas grafik, di kiri bawah dekat **A**. Di Live kedua grafik berbagi riwayat sehingga keduanya kosong bersama. Di Eksperimen hanya kurva dan legenda yang dibersihkan. Tabel, hasil teks dan CSV tetap ada.
 
 ### 7.2 Telemetri dan penghentian

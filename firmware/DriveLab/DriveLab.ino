@@ -9,7 +9,7 @@ Encoder knob(24,25);
 
 using namespace dl;
 
-static const char FW_VERSION[] = "D2.0";
+static const char FW_VERSION[] = "D2.1";
 
 // ---------- Pin (sketsa praktikum, [F]) ----------
 static const uint8_t PIN_DIR   = 2;

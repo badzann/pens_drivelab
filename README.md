@@ -1,19 +1,19 @@
 # PENS DriveLab D2
 
-Aplikasi Windows untuk mengendalikan motor DC dengan Arduino Due, memantau kecepatan dan membandingkan respons kontroler. Gunakan firmware D2.0, protokol v1 pada 115200 baud dan **batas duty 15%** untuk semua mode. Arus nominal motor belum diketahui.
+Aplikasi Windows untuk mengendalikan motor DC dengan Arduino Due, memantau kecepatan dan membandingkan respons kontroler. Gunakan firmware D2.1 (D2.0 masih diterima, tetapi batas duty hanya bisa diubah saat IDLE), protokol v1 pada 115200 baud dan **batas duty 15%** untuk semua mode. Arus nominal motor belum diketahui.
 
 ## Membuka aplikasi
 
 1. Siapkan Python 3.12 di PATH. Klik dua kali **Mulai.cmd** di folder proyek. Peluncur membuat `.venv` dan memasang dependensi saat pertama dijalankan. Siapkan sebelum ke lab bila internet terbatas.
 2. Hanya satu jendela dashboard yang bisa berjalan. Untuk memakai kode baru, hentikan motor, selesaikan rekaman, putuskan koneksi, tutup jendela lama, lalu buka **Mulai.cmd** lagi.
-3. Bila D2.0 sudah terpasang, lanjutkan ke kontrol manual. Untuk pemasangan pertama, ikuti bagian firmware di bawah.
+3. Bila D2.1 sudah terpasang, lanjutkan ke kontrol manual. Untuk pemasangan pertama, ikuti bagian firmware di bawah.
 
 Dari PowerShell di folder proyek, jalankan `.\Mulai.cmd`. Setelah instalasi, perintah langsungnya `.\.venv\Scripts\python.exe app\dashboard.py`.
 
 ## Kontrol manual dan rekam CSV
 
 1. Periksa rangkaian dan batas catu bersama pendamping lab. Tutup Serial Monitor atau probe yang memakai port yang sama. Di blok kiri pilih Programming Port (contoh COM10), klik **Hubungkan**. Daftar port diperbarui otomatis setiap detik saat belum terhubung. Port Arduino ditaruh paling atas, dan port yang baru dicolok langsung terpilih. Tunggu status IDLE, telemetri bergerak dan poros berhenti. Tombol kini bertuliskan **Putuskan**.
-2. Pilih OL, arah yang sesuai, PWM manual 10% dan batas 15%. **START** mengirim pengaturan lalu menjalankan motor. Tombol berubah menjadi **STOP** dan tetap terlihat saat isian digulir. **Terapkan kontrol** mengirim perubahan parameter. Untuk mengubah batas, lakukan saat IDLE.
+2. Pilih OL, arah yang sesuai, PWM manual 10% dan batas 15%. **START** mengirim pengaturan lalu menjalankan motor. Tombol berubah menjadi **STOP** dan tetap terlihat saat isian digulir. **Terapkan kontrol** mengirim batas duty lebih dulu, lalu perubahan parameter. Dengan D2.1, batas bisa diubah saat motor berjalan. Kenaikan di atas batas yang sudah dikonfirmasi memunculkan dialog yang tidak mengunci tombol STOP.
 3. Di **Live**, bandingkan kecepatan terukur (PV) dengan target (SP). Grafik Duty menunjukkan perintah efektif motor. Saat CW dan duty nonnol, level pin D3 terbalik terhadap duty efektif. Arahkan kursor ke grafik untuk melihat ikon hapus di kiri bawah di samping tombol **A**. Ikon ini mengosongkan kedua grafik Live. Di **Eksperimen**, ikon menghapus kurva dan legenda saja. Tabel, berkas dan rekaman tetap ada.
 4. Klik **Rekam CSV** untuk merekam manual. Tekan **STOP**, pastikan IDLE, duty 0% dan tunggu poros benar-benar berhenti. STOP tidak mengakhiri rekaman manual. Klik **Selesai merekam** agar bagian saat motor berhenti ikut tersimpan.
 5. Untuk uji PI pada rig ini, contoh yang sudah diuji adalah 450 RPM, Kp 0,5 dan Ki 1. Ulangi START dan STOP. Saat selesai klik **Putuskan**. Jika muncul “MCU memulai sesi baru (reset)”, periksa kondisi motor dan kabel, hubungkan lagi dan tunggu telemetri baru. Eksperimen lama tidak dilanjutkan otomatis. Jika ada fault, selesaikan penyebabnya sebelum **Clear fault**.

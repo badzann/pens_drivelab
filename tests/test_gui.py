@@ -696,23 +696,93 @@ class DashboardTests(unittest.TestCase):
         self.connect(FakePort())
         self.check_limit_declined(w.runbtn, 25)
 
-    def test_limit_default_and_running_apply_do_not_ask(self):
-        self.connect(FakePort())
+    def running(self):
         w = self.win
+        w.mode.setCurrentIndex(0)           # OL: PWM ikut terkirim
+        w.pwm.setValue(10)
         with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as ask:
             w.runbtn.click()
             self.assertTrue(self.pump.until(lambda: "START" in self.port.verbs, 2))
-            self.assertIn(["CAL", "UMAX", "150"], self.port.controls())
             self.port.state = 1
             self.assertTrue(self.pump.until(lambda: w.last_frame.st == 1 and not w.start_pending, 2))
-            w.limit.setValue(25)
+            ask.assert_not_called()
+
+    def test_limit_default_and_running_apply_do_not_ask(self):
+        self.connect(FakePort())
+        w = self.win
+        self.running()
+        self.assertIn(["CAL", "UMAX", "150"], self.port.controls())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as ask:
+            w.limit.setValue(12)
+            before = len(self.port.verbs)
             w.applybtn.click()
             self.assertTrue(self.pump.until(lambda: not w.pending, 2))
-            self.assertEqual(self.port.verbs.count("CAL"), 1)
-            self.assertEqual(self.port.verbs[-1], "DIR")
-            w.runbtn.click()
-            self.assertTrue(self.pump.until(lambda: "STOP" in self.port.verbs, 2))
             ask.assert_not_called()
+        # D2.1: batas duty ikut terkirim saat RUNNING, selalu sebelum PWM/SP.
+        self.assertEqual(self.port.verbs[before:], ["CAL", "GAINS", "TF", "AW", "SP", "MODE", "DIR", "PWM"])
+        self.assertEqual(self.port.controls()[-8], ["CAL", "UMAX", "120"])
+        self.assertIn("batas 12%", w.note.text())
+        w.runbtn.click()
+        self.assertTrue(self.pump.until(lambda: "STOP" in self.port.verbs, 2))
+
+    def test_running_limit_increase_confirms_without_blocking_stop(self):
+        self.connect(FakePort())
+        w = self.win
+        self.running()
+        w.limit.setValue(25)
+        w.pwm.setValue(20)
+        before = len(self.port.verbs)
+        w.applybtn.click()
+        box = w.limit_box
+        self.assertIsNotNone(box, "dialog konfirmasi muncul")
+        self.assertFalse(box.isModal(), "STOP harus tetap bisa ditekan")
+        self.assertTrue(w.runbtn.isEnabled() and w.runbtn.text() == "STOP")
+        self.pump.until(lambda: False, 0.2)
+        self.assertEqual(self.port.verbs[before:], [], "belum ada perintah sebelum Yes")
+        box.button(QMessageBox.Yes).click()
+        self.assertTrue(self.pump.until(lambda: not w.pending and "PWM" in self.port.verbs[before:], 2))
+        sent = self.port.controls()[-8:]
+        self.assertEqual((sent[0], sent[-1]), (["CAL", "UMAX", "250"], ["PWM", "200"]))
+        self.assertEqual(w.note.property("level"), "ok")
+        self.assertIn("batas 25%", w.note.text())
+        # Naik lagi ke 30%, lalu STOP saat dialog terbuka: dialog batal, batas tidak dikirim.
+        w.limit.setValue(30)
+        before = len(self.port.verbs)
+        w.applybtn.click()
+        box = w.limit_box
+        self.assertIsNotNone(box)
+        w.runbtn.click()
+        self.assertIsNone(w.limit_box)
+        box.button(QMessageBox.Yes).click()
+        self.assertTrue(self.pump.until(lambda: "STOP" in self.port.verbs[before:], 2))
+        self.pump.until(lambda: False, 0.2)
+        self.assertEqual(self.port.verbs[before:], ["STOP"])
+
+    def test_running_limit_no_sends_nothing(self):
+        self.connect(FakePort())
+        w = self.win
+        self.running()
+        w.limit.setValue(25)
+        before = len(self.port.verbs)
+        w.applybtn.click()
+        w.limit_box.button(QMessageBox.No).click()
+        self.pump.until(lambda: False, 0.2)
+        self.assertEqual(self.port.verbs[before:], [])
+        self.assertEqual(w.note.property("level"), "warn")
+        self.assertIsNone(w.limit_box)
+
+    def test_rejected_limit_explains_and_sends_nothing_else(self):
+        self.connect(FakePort())
+        w = self.win
+        self.running()
+        self.port.reject.add("CAL")
+        w.limit.setValue(12)
+        before = len(self.port.verbs)
+        w.applybtn.click()
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertEqual(self.port.verbs[before:], ["CAL"])
+        self.assertEqual(w.note.property("level"), "error")
+        self.assertIn("D2.1", w.note.text())
 
     def test_limit_no_cancels_benchmark(self):
         self.connect(FakePort())

@@ -272,8 +272,9 @@ class Core {
     if (strcmp(verb,"CAL")) return err(ACK_UNKNOWN_VERB,nullptr);
     // CAL,<kunci>,<nilai>
     if (n < 2) return err(ACK_BAD_ARG, nullptr);
-    if (st != ST_IDLE) return err(ACK_WRONG_STATE, "IDLE_ONLY");
     const char* k = args[0];
+    // D2.1: UMAX juga saat RUNNING. Batas turun langsung memotong duty (control/uCmd10_).
+    if (st != ST_IDLE && !(st == ST_RUNNING && !strcmp(k, "UMAX"))) return err(ACK_WRONG_STATE, "IDLE_ONLY");
     long iv; float fv;
     if (!strcmp(k,"UMAX") || !strcmp(k,"ILIM")) {
       if (!parseInt(args[1],iv) || iv<0) return err(ACK_BAD_ARG,nullptr);

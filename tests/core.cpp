@@ -47,6 +47,22 @@ int main(){
     for(unsigned t=6500;t<7000;t+=20)m.tick(t,0,24,0,false);
     assert(!m.u10);assert(!call(m,{"CLEAR"}).code && m.st==ST_IDLE);
   }
+  {  // D2.1: batas duty bisa diubah saat RUNNING, kunci CAL lain tetap IDLE saja
+    Core c; call(c,{"HELLO","1"}); call(c,{"PWM","150"}); call(c,{"START"});
+    for(unsigned t=20;t<=400;t+=20) step(c,t,1000);
+    assert(c.st==ST_RUNNING && c.u10==150);
+    assert(!call(c,{"CAL","UMAX","250"}).code && c.limit==250);
+    assert(!call(c,{"PWM","250"}).code); step(c,420,1000); assert(c.u10==250);
+    assert(!call(c,{"CAL","UMAX","100"}).code); step(c,440,1000); assert(c.u10==100);
+    assert(call(c,{"CAL","CPR","900"}).code==ACK_WRONG_STATE);
+    assert(call(c,{"CAL","UMAX","1001"}).code==ACK_OUT_OF_RANGE && c.limit==100);
+    Core p; call(p,{"HELLO","1"}); call(p,{"MODE","1"}); call(p,{"GAINS","5","0","0"});
+    call(p,{"SP","1000"}); call(p,{"START"});
+    for(unsigned t=20;t<=1600;t+=20) step(p,t,1000);
+    assert(p.u10==150);                                   // jenuh di batas awal
+    assert(!call(p,{"CAL","UMAX","300"}).code); step(p,1620,1000); assert(p.u10==300);
+  }
+  puts("PASS batas duty diubah saat RUNNING (D2.1)");
   puts("PASS STALL, OVERCURRENT, UNDERVOLT, OVERVOLT, ENC_SIGN, REV_TIMEOUT, OVERRUN and clear");
   puts("PASS 5 modes, limit, reverse, stop, watchdog, sign");
 }
