@@ -23,12 +23,16 @@ from test_worker import Pump, app  # noqa: E402,F401
 class DashboardTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        # calibration.json milik operator di folder proyek tidak boleh ikut terbaca.
+        self.root = patch("dashboard.ROOT", Path(self.tmp.name))
+        self.root.start()
         self.win = Dashboard()
         self.win.output = Path(self.tmp.name)
         self.pump = Pump()
 
     def tearDown(self):
         self.win.close()
+        self.root.stop()
         self.tmp.cleanup()
 
     def connect(self, port):
@@ -46,7 +50,7 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(self.win.runbtn.isEnabled(), "START/STOP tidak boleh ikut nonaktif")
         self.assertTrue(self.pump.until(lambda: self.win.applybtn.isEnabled(), 8))
         self.assertGreater(time.monotonic() - start, 1.0)
-        self.assertEqual(self.win.note.text(), "Parameter diterima firmware.")
+        self.assertTrue(self.win.note.text().startswith("Kontrol diterapkan "), self.win.note.text())
         self.assertEqual(self.win.applybtn.text(), "Terapkan kontrol")
         sent = [v for v in self.port.ids.values()]
         self.assertEqual(sent[-7:], ["CAL", "GAINS", "TF", "AW", "SP", "MODE", "DIR"])
@@ -758,6 +762,79 @@ class DashboardTests(unittest.TestCase):
         self.assertIn(["CAL", "UMAX", "150"], self.port.controls())
         self.assertEqual(w.calibration, {"UMAX": 150})
         self.assertNotEqual(w.note.property("level"), "warn")
+
+    def test_apply_feedback_is_visible_on_every_press(self):
+        w = self.win
+        self.connect(FakePort(delay={"GAINS": 0.3}))
+        w.mode.setCurrentIndex(1)
+        w.sp.setValue(450)
+        w.applybtn.click()
+        self.assertEqual(w.note.text(), "Mengirim parameter kontrol…")
+        self.assertTrue(self.pump.until(lambda: w.applybtn.isEnabled(), 5))
+        self.assertEqual(w.note.property("level"), "ok")
+        self.assertTrue(w.note.text().startswith("Kontrol diterapkan "), w.note.text())
+        self.assertIn("P · CW · SP 450 RPM · batas 15%", w.note.text())
+        w.applybtn.click()
+        self.assertEqual(w.note.text(), "Mengirim parameter kontrol…", "tekan kedua juga terlihat")
+
+
+def ports(*items):
+    return [Mock(device=d, vid=v, description=d) for d, v in items]
+
+
+class PortDetectionTests(unittest.TestCase):
+    BT, DUE = ("COM5", None), ("COM11", 0x2341)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.found = ports(self.BT)
+        self.patch = patch("dashboard.comports", lambda: self.found)
+        self.patch.start()
+        self.root = patch("dashboard.ROOT", Path(self.tmp.name))
+        self.root.start()
+        self.win = Dashboard()
+        self.win.output = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.win.close()
+        self.root.stop()
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def items(self):
+        return [self.win.port.itemText(i) for i in range(self.win.port.count())]
+
+    def test_list_follows_plugged_and_unplugged_ports(self):
+        w = self.win
+        self.assertTrue(w.port_timer.isActive(), "deteksi port berjalan selama aplikasi terbuka")
+        self.assertEqual((self.items(), w.port.currentText()), (["COM5"], "COM5"))
+        self.found = ports(self.BT, self.DUE)
+        w.refresh_ports()
+        self.assertEqual((self.items(), w.port.currentText()), (["COM11", "COM5"], "COM11"))
+        self.found = ports(self.BT)
+        w.refresh_ports()
+        self.assertEqual((self.items(), w.port.currentText()), (["COM5"], "COM5"))
+        self.found = []
+        w.refresh_ports()
+        self.assertEqual((self.items(), w.port.currentText()), ([], ""))
+
+    def test_typed_port_is_kept(self):
+        w = self.win
+        w.port.setCurrentText("COM20")
+        self.found = ports(self.BT, ("COM7", None))
+        w.refresh_ports()
+        self.assertEqual((self.items(), w.port.currentText()), (["COM5", "COM7"], "COM20"))
+
+    def test_list_is_frozen_while_connected(self):
+        w = self.win
+        w.attach(lambda: FakePort())
+        self.assertTrue(Pump().until(lambda: w.last_frame is not None, 6), w.note.text())
+        self.found = ports(self.DUE)
+        w.refresh_ports()
+        self.assertEqual(self.items(), ["COM5"])
+        w.disconnect()
+        w.refresh_ports()
+        self.assertEqual((self.items(), w.port.currentText()), (["COM11"], "COM11"))
 
 
 if __name__ == "__main__":

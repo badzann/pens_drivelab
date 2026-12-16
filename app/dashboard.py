@@ -231,9 +231,13 @@ class Dashboard(QWidget):
         outer.addLayout(connection)
         self.port = QComboBox()
         self.port.setEditable(True)
-        self.port.addItems(list(dict.fromkeys([p.device for p in comports()] + ["COM10"])))
-        self.port.setCurrentText("COM10")
-        self.port.setToolTip("Port Programming Arduino Due (115200 baud).")
+        self.port.lineEdit().setPlaceholderText("Tidak ada port")
+        self.port.setToolTip("Port Programming Arduino Due (115200 baud). "
+                             "Daftar diperbarui otomatis saat USB dicolok atau dicabut.")
+        self.refresh_ports()
+        self.port_timer = QTimer(self)
+        self.port_timer.timeout.connect(self.refresh_ports)
+        self.port_timer.start(1000)
         connection.addWidget(self.port, 1)
         self.connbtn = self.button(connection, "Hubungkan", self.connect_port)
         self.connbtn.setMinimumWidth(110)
@@ -485,6 +489,31 @@ class Dashboard(QWidget):
         else:
             self.notify(message, "error")
 
+    def refresh_ports(self):
+        """Ikuti port yang dicolok/dicabut. Arduino (VID 0x2341) di atas. Diam saat terhubung."""
+        if self.link or self.connecting or self.port.view().isVisible():
+            return
+        found = sorted(comports(), key=lambda p: (p.vid != 0x2341, len(p.device), p.device))
+        names = [p.device for p in found]
+        old = [self.port.itemText(i) for i in range(self.port.count())]
+        if names == old:
+            return
+        current = self.port.currentText().strip()
+        added = [n for n in names if n not in old]
+        if current and current not in old:
+            choice = current                    # diketik manual, jangan ditimpa
+        elif added:
+            choice = added[0]                   # perangkat yang baru dicolok
+        else:
+            choice = current if current in names else (names[0] if names else "")
+        self.port.blockSignals(True)
+        self.port.clear()
+        for p in found:
+            self.port.addItem(p.device)
+            self.port.setItemData(self.port.count() - 1, p.description, Qt.ToolTipRole)
+        self.port.setCurrentText(choice)
+        self.port.blockSignals(False)
+
     def connect_port(self):
         if self.link or self.connecting:
             self.disconnect()
@@ -630,8 +659,15 @@ class Dashboard(QWidget):
         cmds = self.control_commands()
         if cmds is None:
             return
-        self.send("apply", cmds, self.applybtn,
-                  lambda: self.notify("Parameter diterima firmware.", "ok"))
+        mode = self.mode.currentIndex()
+        target = f"PWM {self.pwm.value():g}%" if not mode else f"SP {int(self.sp.value())} RPM"
+        summary = f"{MODES[mode]} · {('CW', 'CCW')[self.direction.currentIndex()]} · {target}"
+        if cmds[0][0] == "CAL":  # batas duty hanya dikirim saat IDLE
+            summary += f" · batas {self.limit.value():g}%"
+        # Jam membuat tiap penerapan terlihat baru, walau parameternya sama.
+        self.send("apply", cmds, self.applybtn, lambda: self.notify(
+            f"Kontrol diterapkan {time.strftime('%H:%M:%S')}: {summary}.", "ok"))
+        self.notify("Mengirim parameter kontrol…")
 
     def toggle_run(self):
         f = self.last_frame
@@ -1003,6 +1039,7 @@ class Dashboard(QWidget):
         self.connbtn.setFixedHeight(self.port.sizeHint().height())
 
     def closeEvent(self, event):
+        self.port_timer.stop()
         self.exp = None
         if self.link:
             self.worker.close("")

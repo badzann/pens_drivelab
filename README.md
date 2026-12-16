@@ -12,7 +12,7 @@ Dari PowerShell di folder proyek, jalankan `.\Mulai.cmd`. Setelah instalasi, per
 
 ## Kontrol manual dan rekam CSV
 
-1. Periksa rangkaian dan batas catu bersama pendamping lab. Tutup Serial Monitor atau probe yang memakai port yang sama. Di blok kiri pilih Programming Port (contoh COM10), klik **Hubungkan**. Tunggu status IDLE, telemetri bergerak dan poros berhenti. Tombol kini bertuliskan **Putuskan**.
+1. Periksa rangkaian dan batas catu bersama pendamping lab. Tutup Serial Monitor atau probe yang memakai port yang sama. Di blok kiri pilih Programming Port (contoh COM10), klik **Hubungkan**. Daftar port diperbarui otomatis setiap detik saat belum terhubung. Port Arduino ditaruh paling atas, dan port yang baru dicolok langsung terpilih. Tunggu status IDLE, telemetri bergerak dan poros berhenti. Tombol kini bertuliskan **Putuskan**.
 2. Pilih OL, arah yang sesuai, PWM manual 10% dan batas 15%. **START** mengirim pengaturan lalu menjalankan motor. Tombol berubah menjadi **STOP** dan tetap terlihat saat isian digulir. **Terapkan kontrol** mengirim perubahan parameter. Untuk mengubah batas, lakukan saat IDLE.
 3. Di **Live**, bandingkan kecepatan terukur (PV) dengan target (SP). Grafik Duty menunjukkan perintah efektif motor. Saat CW dan duty nonnol, level pin D3 terbalik terhadap duty efektif. Arahkan kursor ke grafik untuk melihat ikon hapus di kiri bawah di samping tombol **A**. Ikon ini mengosongkan kedua grafik Live. Di **Eksperimen**, ikon menghapus kurva dan legenda saja. Tabel, berkas dan rekaman tetap ada.
 4. Klik **Rekam CSV** untuk merekam manual. Tekan **STOP**, pastikan IDLE, duty 0% dan tunggu poros benar-benar berhenti. STOP tidak mengakhiri rekaman manual. Klik **Selesai merekam** agar bagian saat motor berhenti ikut tersimpan.
