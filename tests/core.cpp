@@ -74,6 +74,17 @@ int main(){
     m.take(n,per,hi); assert(n==2 && per==1000 && hi==250);
   }
   puts("PASS pengukur PWM: periode, high, jeda");
+  {  // D2.1: tombol lokal D26 baru dianggap ditekan setelah 30 ms stabil
+    Debounce b;
+    assert(!b.update(true,1000));                          // lonjakan derau 1 sampel
+    assert(!b.update(false,1001));
+    for(uint32_t t=2000;t<2029;++t) assert(!b.update(true,t));
+    assert(b.update(true,2030));                           // tekanan asli
+    assert(b.update(false,2035));                          // lepas juga disaring
+    assert(!b.update(false,2065));
+    assert(!b.update(true,4294967290u) && b.update(true,24));  // aman saat millis() wrap
+  }
+  puts("PASS debounce tombol lokal");
   puts("PASS STALL, OVERCURRENT, UNDERVOLT, OVERVOLT, ENC_SIGN, REV_TIMEOUT, OVERRUN and clear");
   puts("PASS 5 modes, limit, reverse, stop, watchdog, sign");
 }

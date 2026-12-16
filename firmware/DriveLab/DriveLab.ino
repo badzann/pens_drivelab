@@ -234,6 +234,7 @@ static void localUI() {
   static uint32_t pressedAt=0, refreshed=0;
   static bool down=false, wasRunning=false, held=false;
   static int duty=0;
+  static Debounce button;            // D26 + pull-up internal: saring derau motor (D2.1)
   uint32_t now=millis();
   long pos=knob.read()/4, delta=pos-lastKnob;
   lastKnob=pos;
@@ -244,10 +245,13 @@ static void localUI() {
     core.remote=true; Ack a=core.onCommand(now,verb,args,1); core.remote=false;
     if (!a.code) { if (!core.mode) duty=value; sendE("PARAM","L"); }
   }
-  bool pressed=digitalRead(26)==LOW;
+  bool pressed=button.update(digitalRead(26)==LOW, now);
   if (pressed && !down) {
     pressedAt=now; held=false; wasRunning=core.st!=ST_IDLE || core.remote;
-    if (wasRunning) core.onCommand(now,"STOP",nullptr,0);
+    if (wasRunning) {
+      core.onCommand(now,"STOP",nullptr,0);
+      sendE("STOP","L");             // sumber STOP terlihat di PC dan rekaman
+    }
   }
   if (pressed && !held && !wasRunning && !core.remote && now-pressedAt>=800) {
     core.remote=true; core.onCommand(now,"START",nullptr,0); core.remote=false; held=true;

@@ -38,6 +38,7 @@ class Recorder:
         self.writer = None
         self.path = None
         self._pending_json = None
+        self.events = []  # event MCU penting selama rekaman, mis. STOP lokal (D2.1)
 
     @property
     def active(self):
@@ -57,6 +58,7 @@ class Recorder:
             json.dump(meta, out, indent=2)
         self.path = path
         self._pending_json = metadata
+        self.events = []
         try:
             self.file = path.open("x", newline="")
             self.writer = csv.writer(self.file)
@@ -68,6 +70,10 @@ class Recorder:
     def write(self, row, session):
         if self.file:
             self.writer.writerow([*row, session])
+
+    def note(self, t_s, payload):
+        if self._pending_json is not None:
+            self.events.append(dict(t_s=round(t_s, 3), payload=payload))
 
     def close_csv(self):
         # close() bisa gagal saat flush. Jangan pakai ulang writer yang sudah gagal.
@@ -85,6 +91,8 @@ class Recorder:
             meta = json.loads(path.read_text(encoding="utf-8"))
             meta["end"] = dict(reason=reason, message=message,
                                ended_at=datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+            if self.events:
+                meta["events"] = self.events
             # Ganti JSON hanya setelah seluruh isi berhasil ditulis dan ditutup.
             tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                               suffix=".tmp", delete=False)

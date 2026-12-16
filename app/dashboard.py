@@ -140,6 +140,7 @@ class Dashboard(QWidget):
         self.skipped_umax = False
         self.limit_box = None
         self.zero_samples = None
+        self.event_index = 0
         self.clock = Timeline()
         self.trace = deque(maxlen=1500)
         self.recorder = Recorder(ROOT / "runs", self.meta)
@@ -609,6 +610,7 @@ class Dashboard(QWidget):
         self.connecting = False
         self.set_busy(self.connbtn, False)
         self.link = self.worker.link
+        self.event_index = len(self.link.events)   # event sebelum koneksi ini diabaikan
         self.confirmed_umax = TESTED_UMAX
         self.calibration = info["calibration"]
         status = info["status"]
@@ -1145,6 +1147,17 @@ class Dashboard(QWidget):
             self.on_frame(row)
         if changed and self.link is link:
             self.refresh_live()
+        if self.link is link:
+            self.check_events(link)
+
+    def check_events(self, link):
+        events = link.events
+        while self.event_index < len(events):
+            _, payload = events[self.event_index]
+            self.event_index += 1
+            if payload.split(",")[2:4] == ["STOP", "L"]:
+                self.recorder.note(self.clock.elapsed / 1e6, payload)
+                self.notify("Motor dihentikan oleh tombol lokal di modul (D26), bukan oleh aplikasi.", "warn")
 
     def on_frame(self, row):
         self.last_rx = time.monotonic()

@@ -165,6 +165,18 @@ struct PwmMeter {
   }
 };
 
+// Debounce input digital (D2.1). Level baru diterima setelah stabil holdMs, sehingga
+// lonjakan derau motor pada pull-up lemah tidak terbaca sebagai tekanan tombol.
+struct Debounce {
+  uint32_t since = 0;
+  bool raw = false, stable = false;
+  bool update(bool level, uint32_t nowMs, uint32_t holdMs = 30) {
+    if (level != raw) { raw = level; since = nowMs; }
+    else if (raw != stable && nowMs - since >= holdMs) stable = raw;
+    return stable;
+  }
+};
+
 // Antrean frame keluar. Frame F dibuang bila ruang sisa kurang dari kHeadroom
 // supaya ack dan event tetap muat.
 class OutQueue {

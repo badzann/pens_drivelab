@@ -948,6 +948,34 @@ class CurrentZeroTests(unittest.TestCase):
         self.assertTrue(w.zerobtn.isEnabled())
 
 
+class LocalStopTests(unittest.TestCase):
+    setUp, tearDown, connect = DashboardTests.setUp, DashboardTests.tearDown, DashboardTests.connect
+
+    def test_local_stop_event_is_shown_and_recorded(self):
+        w = self.win
+        port = FakePort()
+        self.connect(port)
+        w.recbtn.click()
+        port.state = 1
+        self.assertTrue(self.pump.until(lambda: w.last_frame.st == 1, 2))
+        port._push("E,7,STOP,L")
+        self.assertTrue(self.pump.until(lambda: "tombol lokal" in w.note.text(), 2), w.note.text())
+        self.assertEqual(w.note.property("level"), "warn")
+        w.recbtn.click()
+        meta = json.loads(w.recorder.path.with_suffix(".json").read_text())
+        self.assertEqual([e["payload"] for e in meta["events"]], ["E,7,STOP,L"])
+        self.assertIsInstance(meta["events"][0]["t_s"], float)
+
+    def test_other_events_and_old_events_are_ignored(self):
+        w = self.win
+        port = FakePort()
+        port._push("E,1,STOP,L")                 # sebelum koneksi selesai: bukan sesi ini
+        self.connect(port)
+        port._push("E,2,PARAM,L")
+        self.pump.until(lambda: False, 0.3)
+        self.assertNotIn("tombol lokal", w.note.text())
+
+
 def ports(*items):
     return [Mock(device=d, vid=v, description=d) for d, v in items]
 
