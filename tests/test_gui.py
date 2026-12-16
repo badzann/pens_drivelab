@@ -867,6 +867,7 @@ class PwmPanelTests(unittest.TestCase):
         w = self.win
         self.connect(FakePort())
         self.assertIn("Belum ada data PWM", w.pwm_text)
+        self.port.state, self.port.u10 = 1, 850              # CW 85%: pin = 255 − duty
         self.port._push("W,100,1000,150,0,38")
         self.assertTrue(self.pump.until(lambda: "1000 Hz" in w.pwm_text, 2), w.pwm_text)
         x, y = w.pwm_curve.getData()
@@ -876,13 +877,41 @@ class PwmPanelTests(unittest.TestCase):
         self.assertIn("T 1.000 ms", w.pwm_text)
         self.assertIn("duty pin 15.0%", w.pwm_text)
         self.assertIn("ke motor 85.0%", w.pwm_text)             # CW: level pin dibalik
+        self.port.dr, self.port.u10 = 1, 1000                # CCW 100%: pin HIGH terus
         self.port._push("W,0,0,0,1,255")
         self.assertTrue(self.pump.until(lambda: "diam" in w.pwm_text, 2), w.pwm_text)
         self.assertIn("HIGH", w.pwm_text)
+        self.assertIn("ke motor 100%", w.pwm_text)
         x, y = w.pwm_curve.getData()
         self.assertEqual(set(y), {1})
         w.disconnect()
         self.assertTrue(self.pump.until(lambda: "Belum ada data PWM" in w.pwm_text, 2))
+
+
+    def wave(self, frame, **f):
+        for k, v in f.items():
+            setattr(self.port, k, v)
+        self.port._push(frame)
+        wave, w = tuple(int(x) for x in frame.split(",")[1:]), self.win
+        self.assertTrue(self.pump.until(
+            lambda: w.link.wave == wave and w.last_frame.u10 == self.port.u10
+            and w.last_frame.dr == self.port.dr, 2), w.pwm_text)
+        self.pump.until(lambda: False, 0.1)                   # frame F berikutnya menggambar ulang
+        return w.pwm_text
+
+    def test_motor_duty_follows_actual_drive_state(self):
+        self.connect(FakePort())
+        # IDLE CW: DIR LOW, PWM 0 → pin LOW terus dan motor diam (temuan lab 16-12).
+        text = self.wave("W,0,0,0,0,0", state=0, dr=0, u10=0)
+        self.assertIn("ke motor 0%", text)
+        # CW 100%: DIR HIGH, PWM 0 → pin LOW terus tetapi motor penuh.
+        self.assertIn("ke motor 100%", self.wave("W,0,0,0,0,0", state=1, dr=0, u10=1000))
+        # CCW 30%: pin = duty.
+        self.assertIn("ke motor 30.0%", self.wave("W,100,1000,300,0,77", dr=1, u10=300))
+        # W (rata-rata 100 ms) tidak cocok dengan duty F terbaru, misalnya saat ramp: jangan menebak.
+        text = self.wave("W,100,1000,150,0,38", dr=0, u10=500)
+        self.assertIn("ke motor ?", text)
+        self.assertIn("duty pin 15.0%", text)
 
 
 class CurrentZeroTests(unittest.TestCase):

@@ -64,8 +64,9 @@ OL_NA = "Tidak berlaku untuk OL: OL dikendalikan duty, bukan target RPM."
 DUTY_TIP = ("Duty = perintah kontroler ke motor, per tick 20 ms. Level pin D3 bisa terbalik: "
             "saat CW pin bernilai 100% − duty. Gelombang pin yang terukur ada di panel PWM.")
 PWM_TIP = ("Gelombang pin D3 diukur firmware D2.1 dari tepi naik/turun, rata-rata tiap 100 ms. "
-           "Sumbu waktu memakai periode terukur (Due ±1 kHz). \"ke motor\" memperhitungkan arah: "
-           "CW membalik level pin.")
+           "Sumbu waktu memakai periode terukur (Due ±1 kHz). \"Ke motor\" memperhitungkan pin DIR: "
+           "CW dengan duty > 0 membalik level pin, saat henti pin LOW berarti motor 0%. "
+           "\"?\" muncul bila ukuran 100 ms belum cocok dengan duty terbaru, misalnya saat ramp.")
 TABLE = [
     ("Mode", None, "Mode kontrol dan nomor ulangan."),
     ("Rise (s)", "rise_s", "Waktu naik dari 10% ke 90% perubahan respons."),
@@ -439,9 +440,15 @@ class Dashboard(QWidget):
         b.clicked.connect(invoke)
         return b
 
-    def show_pwm(self, wave, dr=0):
-        """Gambar 3 periode gelombang pin D3 dengan sumbu waktu nyata (ms)."""
-        key = (wave, dr)
+    def show_pwm(self, wave, dr=0, u10=0):
+        """Gambar 3 periode gelombang pin D3 dengan sumbu waktu nyata (ms).
+
+        Level pin dibalik hanya saat DIR HIGH, yaitu CW dengan duty > 0 (mapDrive).
+        Saat henti DIR LOW dan PWM 0. "Ke motor" dihitung dari pin terukur dan
+        keadaan DIR menurut frame F terbaru. Bila tidak cocok dengan duty F
+        (W dirata-rata 100 ms, misalnya saat ramp), tampilkan "?".
+        """
+        key = (wave, dr, u10)
         if key == self.pwm_shown:
             return
         self.pwm_shown = key
@@ -451,19 +458,22 @@ class Dashboard(QWidget):
             text = "Belum ada data PWM.\nPerlu firmware D2.1 dan koneksi aktif."
         else:
             n, period, high, level, _ = wave
+            pin = 100 * high / period if n else 100 * level
+            dir_high = dr == 0 and (u10 * 255 + 500) // 1000 > 0
+            motor = 100 - pin if dir_high else pin
+            shown = f"{motor:.1f}%" if n else f"{motor:.0f}%"
+            if abs(motor - u10 / 10) > 2:
+                shown = "? (berubah, tunggu stabil)"
             if n:
                 t, h = period / 1000, high / 1000
                 x = [v for k in range(3) for v in (k * t, k * t + h, k * t + h, (k + 1) * t)]
                 y = [1, 1, 0, 0] * 3
-                pin = 100 * high / period
-                motor = 100 - pin if dr == 0 else pin
                 text = (f"f {1e6 / period:.0f} Hz · T {t:.3f} ms · high {h:.3f} ms\n"
-                        f"duty pin {pin:.1f}% · ke motor {motor:.1f}%")
+                        f"duty pin {pin:.1f}% · ke motor {shown}")
             else:
                 x, y = [0, 3], [level, level]
-                motor = (0 if level else 100) if dr == 0 else (100 if level else 0)
                 text = (f"PWM diam: pin {'HIGH' if level else 'LOW'} terus\n"
-                        f"duty pin {100 * level}% · ke motor {motor}%")
+                        f"duty pin {pin:.0f}% · ke motor {shown}")
             self.pwm_curve.setData(x, y)
             self.pwm_chart.setXRange(0, x[-1] or 3, padding=0)
         self.pwm_text = text
@@ -1235,7 +1245,7 @@ class Dashboard(QWidget):
         self.set_running(r.st in (1, 2, 3) or self.start_pending or self.stop_pending or self.exp is not None)
         link = self.link
         fresh = link is not None and getattr(link, "wave", None) and time.monotonic() - link.wave_at < 1
-        self.show_pwm(link.wave if fresh else None, r.dr)
+        self.show_pwm(link.wave if fresh else None, r.dr, r.u10)
         self.rpm.setText(f"{r.rpm10 / 10:.1f} RPM")
         self.power.setText(f"Duty {r.u10 / 10:.1f}%  ·  {r.v_mV / 1000:.2f} V  ·  {r.i_mA} mA")
         fault = self.link.status.get("fault", "0") if self.link else "0"
