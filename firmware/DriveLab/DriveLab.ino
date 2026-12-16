@@ -249,13 +249,14 @@ static void localUI() {
   if (pressed && !down) {
     pressedAt=now; held=false; wasRunning=core.st!=ST_IDLE || core.remote;
     if (wasRunning) {
-      core.onCommand(now,"STOP",nullptr,0);
+      core.localStop(true);
       sendE("STOP","L");             // sumber STOP terlihat di PC dan rekaman
     }
   }
   if (pressed && !held && !wasRunning && !core.remote && now-pressedAt>=800) {
     core.remote=true; core.onCommand(now,"START",nullptr,0); core.remote=false; held=true;
   }
+  if (!pressed && down) core.localStop(false);
   down=pressed;
   if (now-refreshed>=100) {
     refreshed=now; char line[24]; bool page=(now/3000)%2;

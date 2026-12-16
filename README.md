@@ -18,6 +18,14 @@ Dari PowerShell di folder proyek, jalankan `.\Mulai.cmd`. Setelah instalasi, per
 4. Klik **Rekam CSV** untuk merekam manual. Tekan **STOP**, pastikan IDLE, duty 0% dan tunggu poros benar-benar berhenti. STOP tidak mengakhiri rekaman manual. Klik **Selesai merekam** agar bagian saat motor berhenti ikut tersimpan.
 5. Untuk uji PI pada rig ini, contoh yang sudah diuji adalah 450 RPM, Kp 0,5 dan Ki 1. Ulangi START dan STOP. Saat selesai klik **Putuskan**. Jika muncul “MCU memulai sesi baru (reset)”, periksa kondisi motor dan kabel, hubungkan lagi dan tunggu telemetri baru. Eksperimen lama tidak dilanjutkan otomatis. Jika ada fault, selesaikan penyebabnya sebelum **Clear fault**.
 
+### STOP lokal dan perubahan batas duty (perbaikan R6/R7)
+
+Gunakan dashboard dan sketsa dari revisi yang sama. Versi sebelum dan sesudah perbaikan sama-sama bertuliskan D2.1.
+
+Saat tombol D26 menghentikan motor dalam sesi remote, dashboard membatalkan perintah tertunda dan eksperimen, lalu mengirim STOP untuk mengonfirmasi penerimaan event. Rekaman manual tetap aktif. Lepaskan tombol, tunggu IDLE, duty nol dan poros berhenti. Mulai lagi hanya dengan tindakan baru. Jika muncul `LOCKED LOCAL_STOP` setelah tombol dilepas, pastikan motor berhenti lalu putuskan dan hubungkan kembali. Protokol v1 tetap memakai frame yang sama.
+
+Setelah firmware menerima penurunan batas duty, keluaran mengikuti batas baru paling lambat pada tick kontrol berikutnya, termasuk saat ramp dan perpindahan ke OL. Menaikkan batas kembali tidak memulihkan nilai PWM manual lama secara otomatis.
+
 ## Memilih eksperimen
 
 Mulai dari IDLE setelah poros berhenti dan rekaman manual selesai. Aplikasi merekam setiap ulangan otomatis.

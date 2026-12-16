@@ -100,6 +100,16 @@ class Core {
   int32_t speed10() const {return rpm10_;}
   void onHeartbeat(uint32_t nowMs) { if (remote) hbMs_ = nowMs; }
 
+  // D26 menghentikan langsung. Saat remote, tahan START/BEGIN yang masih
+  // dalam perjalanan sampai PC membalas STOP dan tombol telah dilepas.
+  void localStop(bool pressed) {
+    stopHeld_ = pressed;
+    if (pressed) {
+      waitRemoteStop_ = remote;
+      beginStop();
+    }
+  }
+
   // Langkah kontrol, dipanggil sekali per tick setelah pengukuran.
   void tick(uint32_t nowMs, int32_t rpm10Raw, float volts=24, float ampsMa=0, bool late=false, float dt=.02f) {
     rpm10_ = rpm10Raw;
@@ -170,6 +180,7 @@ class Core {
     }
     if (!strcmp(verb, "BYE")) {
       remote = false;
+      waitRemoteStop_ = false;
       beginStop();
       statusDirty = true;
       return ok();
@@ -180,11 +191,15 @@ class Core {
       return a;
     }
     if (!strcmp(verb, "STOP") || !strcmp(verb, "ABORT")) {
+      if (!strcmp(verb,"STOP")) waitRemoteStop_ = false;
       beginStop();
       return ok();
     }
     if (!remote) return err(ACK_LOCKED,nullptr);
     if (st==ST_FAULT && strcmp(verb,"CLEAR")) return err(ACK_FAULT_ACTIVE,nullptr);
+    if ((stopHeld_ || waitRemoteStop_) &&
+        (!strcmp(verb,"START") || (!strcmp(verb,"TEST") && n>0 && !strcmp(args[0],"BEGIN"))))
+      return err(ACK_LOCKED,"LOCAL_STOP");
     if (!strcmp(verb,"TEST")) {
       if (n==2 && !strcmp(args[0],"BEGIN")) {
         bool id=!strcmp(args[1],"ID");
@@ -278,7 +293,12 @@ class Core {
     long iv; float fv;
     if (!strcmp(k,"UMAX") || !strcmp(k,"ILIM")) {
       if (!parseInt(args[1],iv) || iv<0) return err(ACK_BAD_ARG,nullptr);
-      if (!strcmp(k,"UMAX") && iv<=1000) {limit=iv; if (uCmd10_>limit) uCmd10_=limit;}
+      if (!strcmp(k,"UMAX") && iv<=1000) {
+        limit=iv;
+        // Ramp dan MODE -> OL memakai u10 sebelum tick berikutnya.
+        if (u10>limit) u10=limit;
+        if (uCmd10_>limit) uCmd10_=limit;
+      }
       else if (!strcmp(k,"ILIM") && iv<=50000) currentLimit=iv;
       else return err(ACK_OUT_OF_RANGE,nullptr);
     } else if (!strcmp(k, "CPR")) {
@@ -313,6 +333,7 @@ class Core {
   }
 
  private:
+  bool stopHeld_ = false, waitRemoteStop_ = false;
   uint32_t revMs=0,startMs=0;
   uint8_t pendingDir=0, quietN=0, signN=0, stallN=0, currentN=0, lowN=0, highN=0, lateN=0;
   bool lowVoltage=false, highVoltage=false, highCurrent=false;

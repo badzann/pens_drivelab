@@ -137,6 +137,7 @@ class Link:
         self.alive = True
         self.fq = queue.Queue()  # frame F: list[int]
         self.events = []  # (waktu, payload) untuk E dan I
+        self.local_stop_index = 0  # posisi E,STOP,L terakhir yang belum ditangani GUI (mulai 1)
         self.status = {}  # frame S terakhir
         self.ident = None  # frame I terakhir
         self.wave = None  # frame W terakhir (D2.1): (n, period_us, high_us, level, pwm)
@@ -220,11 +221,14 @@ class Link:
                 self.ident = f[1:]
                 self.events.append((time.time(), p))
             elif t == "E":
-                if len(f) > 2 and f[2] == "BOOT":
-                    with self.ack_cv:
+                with self.ack_cv:
+                    if len(f) > 2 and f[2] == "BOOT":
                         self.epoch += 1
                         self.ack_cv.notify_all()
-                self.events.append((time.time(), p))
+                    if f[2:4] == ["STOP", "L"] and self.hb:
+                        self.local_stop_index = len(self.events) + 1
+                        self.ack_cv.notify_all()
+                    self.events.append((time.time(), p))
             else:
                 self.bad_frames += 1
         except (ValueError, IndexError):
@@ -246,7 +250,9 @@ class Link:
     def command(self, verb, *args, retries=3, timeout=0.25, cancel=None, epoch=None):
         """Kirim perintah, tunggu ack. Mengembalikan (kode, detail). Perintah bersifat idempoten."""
         def cancelled():
-            return ((cancel is not None and cancel.is_set())
+            # Hentikan batch worker sejak E diterima, termasuk retry sebelum poll Qt.
+            # STOP prioritas, BYE dan handshake tidak memakai cancel.
+            return ((cancel is not None and (cancel.is_set() or self.local_stop_index))
                     or (epoch is not None and epoch != self.epoch))
 
         cid = self.next_id

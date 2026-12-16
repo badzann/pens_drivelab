@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dashboard import Dashboard, QApplication, QMessageBox, single_instance  # noqa: E402
 from fake_port import FakePort  # noqa: E402
-from drivelab_probe import Sample  # noqa: E402
+from drivelab_probe import Sample, wrap  # noqa: E402
 from test_worker import Pump, app  # noqa: E402,F401
 
 
@@ -951,6 +951,109 @@ class CurrentZeroTests(unittest.TestCase):
 class LocalStopTests(unittest.TestCase):
     setUp, tearDown, connect = DashboardTests.setUp, DashboardTests.tearDown, DashboardTests.connect
 
+    def stop_during_setup(self, button):
+        self.connect(FakePort(delay={"GAINS": 0.18}))
+        w = self.win
+        button.click()
+        self.assertTrue(self.pump.until(lambda: "GAINS" in self.port.verbs, 2))
+        self.port._push("E,9,STOP,L")
+        self.assertTrue(self.pump.until(lambda: not w.pending and not w.stop_pending, 3))
+        self.assertNotIn("START", self.port.verbs)
+        self.assertNotIn("TEST", self.port.verbs)
+        self.assertEqual(self.port.verbs[-1], "STOP")
+        self.assertIsNone(w.exp)
+        self.assertFalse(w.start_pending or w.recorder.active)
+        self.assertFalse(list(w.output.iterdir()))
+        self.assertIn("tombol lokal", w.note.text())
+
+    def test_local_stop_during_start_needs_new_click(self):
+        self.stop_during_setup(self.win.runbtn)
+        self.port.delay.clear()
+        self.win.runbtn.click()
+        self.assertTrue(self.pump.until(lambda: "START" in self.port.verbs, 2))
+        self.assertEqual(self.port.verbs.count("START"), 1)
+
+    def test_local_stop_during_benchmark_setup(self):
+        self.stop_during_setup(self.win.benchbtn)
+
+    def test_local_stop_before_queued_ack_cannot_begin(self):
+        self.connect(FakePort())
+        w = self.win
+        w.timer.stop()
+        w.idbtn.click()
+        # ACK setup sudah masuk, callback Qt belum dijalankan.
+        deadline = time.monotonic() + 2
+        while "AW" not in self.port.verbs and time.monotonic() < deadline:
+            time.sleep(0.002)
+        self.assertIn("AW", self.port.verbs)
+        w.link._dispatch(wrap("E,3,STOP,L").rstrip())
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertNotIn("TEST", self.port.verbs)
+        self.assertIsNone(w.exp)
+        self.assertFalse(list(w.output.iterdir()))
+
+    def test_local_stop_between_trials_cancels_continuation(self):
+        DashboardTests.begin_replay(self)
+        w = self.win
+        w.recorder.close("completed")
+        w.exp.phase, w.exp.acked = 0, True
+        while not w.link.fq.empty():
+            w.link.fq.get_nowait()
+        w.link._dispatch(wrap("E,4,STOP,L").rstrip())
+        w.link.fq.put(DashboardTests.frame(self, 0))
+        w.poll()
+        self.assertTrue(self.pump.until(lambda: not w.pending, 2))
+        self.assertIsNone(w.exp)
+        self.assertIsNotNone(w.link)
+        self.assertEqual(self.port.verbs[-1], "STOP")
+        self.assertEqual(self.port.verbs.count("TEST"), 1)
+
+    def test_local_stop_during_experiment_records_event_before_abort(self):
+        DashboardTests.begin_replay(self)
+        w = self.win
+        w.on_frame(DashboardTests.frame(self, 64))
+        while not w.link.fq.empty():
+            w.link.fq.get_nowait()
+        w.link._dispatch(wrap("E,5,STOP,L").rstrip())
+        w.link.fq.put(DashboardTests.frame(self, 0))
+        w.poll()
+        self.assertIsNone(w.exp)
+        meta = json.loads(w.recorder.path.with_suffix(".json").read_text())
+        self.assertEqual(meta["end"]["reason"], "abort")
+        self.assertEqual([e["payload"] for e in meta["events"]], ["E,5,STOP,L"])
+
+    def test_local_stop_invalidates_running_confirmation(self):
+        self.connect(FakePort())
+        w = self.win
+        self.port.state = 1
+        self.assertTrue(self.pump.until(lambda: w.last_frame.st == 1, 2))
+        w.limit.setValue(25)
+        w.applybtn.click()
+        self.assertIsNotNone(w.limit_box)
+        self.port._push("E,6,STOP,L")
+        self.port.state = 0
+        self.assertTrue(self.pump.until(lambda: "tombol lokal" in w.note.text(), 2))
+        self.assertIsNone(w.limit_box)
+        self.assertEqual(w.confirmed_umax, 150)
+
+    def test_local_stop_invalidates_idle_dialog_even_after_stop_ack(self):
+        self.connect(FakePort())
+        w = self.win
+        w.limit.setValue(25)
+        observed = []
+
+        def delayed_yes(*args):
+            self.port._push("E,8,STOP,L")
+            observed.append(self.pump.until(lambda: "STOP" in self.port.verbs and not w.stop_pending, 2))
+            return QMessageBox.Yes
+
+        with patch.object(QMessageBox, "question", side_effect=delayed_yes):
+            w.runbtn.click()
+        self.assertEqual(observed, [True])
+        self.assertEqual(w.confirmed_umax, 150)
+        self.assertFalse(w.start_pending or w.pending)
+        self.assertEqual(self.port.verbs[2:], ["STOP"])
+
     def test_local_stop_event_is_shown_and_recorded(self):
         w = self.win
         port = FakePort()
@@ -961,6 +1064,9 @@ class LocalStopTests(unittest.TestCase):
         port._push("E,7,STOP,L")
         self.assertTrue(self.pump.until(lambda: "tombol lokal" in w.note.text(), 2), w.note.text())
         self.assertEqual(w.note.property("level"), "warn")
+        port.state = 0
+        self.assertTrue(self.pump.until(lambda: not w.stop_pending, 2))
+        self.assertTrue(w.recorder.active)
         w.recbtn.click()
         meta = json.loads(w.recorder.path.with_suffix(".json").read_text())
         self.assertEqual([e["payload"] for e in meta["events"]], ["E,7,STOP,L"])

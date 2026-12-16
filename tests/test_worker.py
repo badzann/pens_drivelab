@@ -107,6 +107,18 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(self.pump.until(lambda: "stop" in self.results, 2))
         self.assertEqual(port.controls()[2:], [["SP", "200"], ["STOP"]])
 
+    def test_local_stop_interrupts_ack_without_gui_poll(self):
+        port = FakePort(silent={"GAINS"})
+        self.connect(port)
+        self.worker.submit("start", [("GAINS", 1, 0, 0), ("START",)])
+        self.worker.submit("bench", [("TEST", "BEGIN", "BENCH")])
+        self.assertTrue(self.pump.until(lambda: "GAINS" in port.verbs, 1))
+        port._push("E,9,STOP,L")
+        self.assertTrue(self.pump.until(lambda: "bench" in self.results, 2))
+        self.assertFalse(self.results["start"][0])
+        self.assertFalse(self.results["bench"][0])
+        self.assertEqual(port.verbs[2:], ["GAINS"])
+
     def test_cancel_at_locked_write(self):
         port = FakePort()
         self.connect(port)

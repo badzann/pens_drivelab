@@ -546,6 +546,9 @@ class Dashboard(QWidget):
         return tag
 
     def on_done(self, tag, ok, message, failure):
+        # ACK lama sudah bisa mengantre di Qt sebelum poll berikutnya.
+        if self.link and self.link.local_stop_index:
+            self.check_events(self.link)
         button, on_ok, on_fail = self.pending.pop(tag, (None, None, None))
         if button:
             self.set_busy(button, False)
@@ -610,7 +613,9 @@ class Dashboard(QWidget):
         self.connecting = False
         self.set_busy(self.connbtn, False)
         self.link = self.worker.link
-        self.event_index = len(self.link.events)   # event sebelum koneksi ini diabaikan
+        self.event_index = len(self.link.events)
+        if self.link.local_stop_index:
+            self.event_index = self.link.local_stop_index - 1
         self.confirmed_umax = TESTED_UMAX
         self.calibration = info["calibration"]
         status = info["status"]
@@ -701,11 +706,13 @@ class Dashboard(QWidget):
             return True
         link = self.link
         epoch = link.epoch
+        serial_no = self.serial_no
         answer = QMessageBox.question(
             self, "Konfirmasi batas duty", self.limit_question(umax),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         # Qt tetap memproses telemetri dan putus koneksi selama dialog terbuka.
-        if self.link is not link or link.epoch != epoch or not link.alive:
+        if (self.link is not link or link.epoch != epoch or not link.alive
+                or link.local_stop_index or self.serial_no != serial_no):
             return False
         if answer != QMessageBox.Yes:
             self.notify("Dibatalkan. Batas duty dan perintah tidak dikirim.", "warn")
@@ -731,7 +738,7 @@ class Dashboard(QWidget):
             if self.limit_box is not box:
                 return                      # sudah dibatalkan oleh STOP atau putus koneksi
             self.limit_box = None
-            if self.link is not link or link.epoch != epoch or not link.alive:
+            if self.link is not link or link.epoch != epoch or not link.alive or link.local_stop_index:
                 return
             if box.standardButton(button) != QMessageBox.Yes:
                 self.notify("Dibatalkan. Batas duty dan perintah tidak dikirim.", "warn")
@@ -842,7 +849,7 @@ class Dashboard(QWidget):
         self.notify("STOP dikirim…", "warn")
         self.refresh_enabled()
 
-    def request_stop(self, verb):
+    def request_stop(self, verb, *, local=False):
         self.stop_pending = True
         self.stop_acked_at = None
         self.set_running(True)
@@ -851,7 +858,7 @@ class Dashboard(QWidget):
 
         def acknowledged():
             self.stop_acked_at = time.monotonic()
-            if verb == "STOP":
+            if verb == "STOP" and not local:
                 self.notify("STOP diterima. Pantau IDLE dan RPM.", "ok")
 
         self.pending[tag] = (None, acknowledged, None)
@@ -1137,6 +1144,7 @@ class Dashboard(QWidget):
         if not link.alive or time.monotonic() - self.last_rx > 2:
             self.disconnect("Telemetri terputus. Hubungkan kembali.")
             return
+        self.check_events(link)
         changed = False
         while self.link is link:
             try:
@@ -1157,7 +1165,20 @@ class Dashboard(QWidget):
             self.event_index += 1
             if payload.split(",")[2:4] == ["STOP", "L"]:
                 self.recorder.note(self.clock.elapsed / 1e6, payload)
-                self.notify("Motor dihentikan oleh tombol lokal di modul (D26), bukan oleh aplikasi.", "warn")
+                message = "STOP dari tombol lokal di modul (D26). Tunggu IDLE dan lepas tombol."
+                self.close_limit_box()
+                experiment = self.exp
+                self.exp = None
+                self.start_pending = False
+                # Batalkan antrean sebelum mengizinkan batch baru. STOP ini juga
+                # mengonfirmasi ke firmware bahwa PC sudah memproses D26.
+                self.request_stop("STOP", local=True)
+                with link.ack_cv:
+                    if link.local_stop_index == self.event_index:
+                        link.local_stop_index = 0
+                error = self.close_recording("abort", message) if experiment is not None else ""
+                self.notify(f"{message} {error}".strip(), "error" if error else "warn")
+                self.refresh_enabled()
 
     def on_frame(self, row):
         self.last_rx = time.monotonic()

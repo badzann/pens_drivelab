@@ -85,6 +85,31 @@ int main(){
     assert(!b.update(true,4294967290u) && b.update(true,24));  // aman saat millis() wrap
   }
   puts("PASS debounce tombol lokal");
+  { // D26 saat remote IDLE: perintah tertunda tidak boleh menyalakan motor.
+    Core c; call(c,{"HELLO","1"}); call(c,{"PWM","100"});
+    c.localStop(true);
+    c.localStop(false);
+    assert(call(c,{"START"}).code==ACK_LOCKED);
+    assert(call(c,{"TEST","BEGIN","BENCH"}).code==ACK_LOCKED);
+    assert(call(c,{"TEST","BEGIN","ID"}).code==ACK_LOCKED);
+    step(c,20,0); assert(c.st==ST_IDLE && !c.testing && c.u10==0);
+    assert(!call(c,{"STOP"}).code);
+    assert(!call(c,{"START"}).code);
+    step(c,40,0); assert(c.st==ST_RUNNING && c.u10>0);
+    c.localStop(true);
+    assert(!call(c,{"STOP"}).code);
+    step(c,60,0); assert(c.st==ST_IDLE && c.u10==0);
+    assert(call(c,{"START"}).code==ACK_LOCKED);
+    assert(call(c,{"TEST","BEGIN","ID"}).code==ACK_LOCKED);
+    c.localStop(false);
+    assert(!call(c,{"TEST","BEGIN","ID"}).code);
+    c.localStop(true); c.localStop(false);
+    step(c,80,0); assert(!c.testing && c.st==ST_IDLE);
+    assert(!call(c,{"ABORT"}).code);
+    assert(call(c,{"START"}).code==ACK_LOCKED);
+    call(c,{"BYE"}); call(c,{"HELLO","1"});
+    assert(!call(c,{"START"}).code);
+  }
   puts("PASS STALL, OVERCURRENT, UNDERVOLT, OVERVOLT, ENC_SIGN, REV_TIMEOUT, OVERRUN and clear");
   puts("PASS 5 modes, limit, reverse, stop, watchdog, sign");
 }
