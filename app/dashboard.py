@@ -51,6 +51,8 @@ from protocol import Fast
 from serial_worker import SerialWorker
 
 ROOT = Path(__file__).resolve().parent.parent
+IOFF_DEFAULT, ISENS_DEFAULT = 1640.32, 122.1  # mV dan mV/A, sama dengan bawaan firmware (cal)
+ZERO_FRAMES = 50  # 1 s telemetri untuk kalibrasi nol arus
 TESTED_UMAX = 150  # CAL UMAX dalam permil (15%)
 sys.path.insert(0, str(ROOT / "tools"))
 from drivelab_probe import STATES, open_port  # noqa: E402
@@ -137,6 +139,7 @@ class Dashboard(QWidget):
         self.confirmed_umax = TESTED_UMAX
         self.skipped_umax = False
         self.limit_box = None
+        self.zero_samples = None
         self.clock = Timeline()
         self.trace = deque(maxlen=1500)
         self.recorder = Recorder(ROOT / "runs", self.meta)
@@ -259,6 +262,9 @@ class Dashboard(QWidget):
         self.clearbtn.setToolTip("Hapus fault. Hanya diterima saat motor berhenti dan penyebabnya hilang.")
         self.recbtn = self.button(row, "Rekam CSV", self.toggle_record)
         self.recbtn.setToolTip("Rekam telemetri ke folder runs (CSV + JSON).")
+        self.zerobtn = self.button(outer, "Kalibrasi nol arus", self.calibrate_current)
+        self.zerobtn.setToolTip("Saat IDLE dan poros diam: ukur arus 1 s, geser IOFF supaya arus terbaca 0, "
+                                "kirim CAL IOFF, lalu simpan ke calibration.json.")
         outer.addStretch(1)
         column.setMinimumWidth(320)
         return column
@@ -516,6 +522,7 @@ class Dashboard(QWidget):
                       (self.recbtn, connected and not locked), (self.benchbtn, connected and not locked),
                       (self.suitebtn, connected and not locked), (self.idbtn, connected and not locked),
                       (self.acceptbtn, connected and not locked and self.proposal is not None),
+                      (self.zerobtn, connected and not locked),
                       (self.connbtn, True), (self.runbtn, connected)):
             b.setEnabled(ok and b not in self.busy)
         if self.connbtn not in self.busy:
@@ -645,6 +652,9 @@ class Dashboard(QWidget):
         self.connecting = False
         self.link = None
         self.close_limit_box()
+        if self.zero_samples is not None:
+            self.zero_samples = None
+            self.set_busy(self.zerobtn, False)
         self.exp = None
         self.proposal = None
         self.start_pending = False
@@ -853,6 +863,56 @@ class Dashboard(QWidget):
         error = self.close_recording("abort", message)
         self.notify(f"{message} {error}".strip(), "error")
         self.refresh_enabled()
+
+    # ------------------------------------------------------------ kalibrasi arus
+    def calibrate_current(self):
+        self.require_link()
+        self.idle()
+        if self.last_frame.u10:
+            raise ValueError("Tunggu duty nol.")
+        self.zero_samples = []
+        self.set_busy(self.zerobtn, True)
+        self.notify("Mengukur arus nol selama 1 s. Jangan jalankan motor.")
+
+    def zero_frame(self, r):
+        if r.st != 0 or r.u10 or abs(r.rpm10) >= 300:
+            self.finish_zero("Kalibrasi nol arus dibatalkan: motor bergerak. Tunggu IDLE lalu ulangi.")
+            return
+        self.zero_samples.append(r.i_mA)
+        if len(self.zero_samples) < ZERO_FRAMES:
+            return
+        offset = sum(self.zero_samples) / len(self.zero_samples)
+        self.zero_samples = None
+        try:
+            ioff = float(self.calibration.get("IOFF", IOFF_DEFAULT))
+            isens = float(self.calibration.get("ISENS", ISENS_DEFAULT))
+        except (TypeError, ValueError):
+            self.finish_zero("IOFF atau ISENS di calibration.json bukan angka.")
+            return
+        ioff = round(ioff + offset * isens / 1000, 2)
+        if not 0 <= ioff <= 3300:
+            self.finish_zero(f"IOFF hasil hitung {ioff:.2f} mV di luar 0..3300. Periksa kabel sensor arus.")
+            return
+
+        def saved():
+            self.calibration["IOFF"] = ioff
+            calfile = ROOT / "calibration.json"
+            try:
+                data = json.loads(calfile.read_text()) if calfile.exists() else {}
+                data["IOFF"] = ioff
+                calfile.write_text(json.dumps(data))
+            except (OSError, ValueError) as exc:
+                self.notify(f"IOFF {ioff:.2f} mV aktif di firmware, tetapi gagal disimpan: {exc}", "error")
+                return
+            self.notify(f"Nol arus: IOFF {ioff:.2f} mV (offset {offset:+.0f} mA dihapus). "
+                        "Disimpan di calibration.json dan dikirim ulang setiap terhubung.", "ok")
+
+        self.send("zero", [("CAL", "IOFF", f"{ioff:.2f}")], self.zerobtn, saved)
+
+    def finish_zero(self, message):
+        self.zero_samples = None
+        self.set_busy(self.zerobtn, False)
+        self.notify(message, "error")
 
     def clear_fault(self):
         self.require_link()
@@ -1100,6 +1160,8 @@ class Dashboard(QWidget):
                 and r.u10 == 0 and getattr(row, "received_at", 0) > self.stop_acked_at):
             self.stop_pending = False
             self.refresh_enabled()
+        if self.zero_samples is not None:
+            self.zero_frame(r)
         self.trace.append((self.clock.elapsed / 1e6, r.pv10 / 10, r.sp, r.u10 / 10))
         try:
             self.recorder.write(row, self.clock.session)

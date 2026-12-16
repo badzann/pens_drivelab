@@ -23,6 +23,7 @@ class FakePort:
         self.reject = set(reject)
         self.frames = []  # semua byte terkirim, termasuk H dan retry
         self.state = 0
+        self.i_mA = 0  # arus yang dilaporkan di frame F
         self.verbs = []  # urutan perintah C yang diterima, termasuk retry
         self.ids = {}  # id perintah -> verb, urutan kedatangan pertama (tanpa retry)
         self.closed = False
@@ -48,7 +49,7 @@ class FakePort:
         if now - self._last_f >= 0.02:
             self._last_f = now
             self._seq += 1
-            self._push(f"F,{self._seq % 65536},{self._seq * 20000},{self.state},2,0,0,0,0,0,0,24000,0,8")
+            self._push(f"F,{self._seq % 65536},{self._seq * 20000},{self.state},2,0,0,0,0,0,0,24000,{self.i_mA},8")
 
     def read(self, n):
         self._frame_f()

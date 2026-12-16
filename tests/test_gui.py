@@ -884,6 +884,69 @@ class PwmPanelTests(unittest.TestCase):
         self.assertTrue(self.pump.until(lambda: "Belum ada data PWM" in w.pwm_text, 2))
 
 
+class CurrentZeroTests(unittest.TestCase):
+    setUp, tearDown, connect = DashboardTests.setUp, DashboardTests.tearDown, DashboardTests.connect
+
+    def calfile(self):
+        return Path(self.tmp.name) / "calibration.json"
+
+    def test_zero_offset_is_measured_sent_and_saved(self):
+        w = self.win
+        self.calfile().write_text('{"ESIGN": 1}')
+        port = FakePort()
+        port.i_mA = -193
+        self.connect(port)
+        self.assertTrue(w.zerobtn.isEnabled())
+        w.zerobtn.click()
+        self.assertFalse(w.zerobtn.isEnabled(), "tombol sibuk selama pengukuran")
+        self.assertTrue(self.pump.until(lambda: w.zerobtn.isEnabled() and not w.pending, 5), w.note.text())
+        # 1640,32 mV + (−193 mA × 122,1 mV/A) = 1616,75 mV
+        self.assertIn(["CAL", "IOFF", "1616.75"], port.controls())
+        self.assertEqual(json.loads(self.calfile().read_text()), {"ESIGN": 1, "IOFF": 1616.75})
+        self.assertEqual(w.calibration["IOFF"], 1616.75)
+        self.assertEqual(w.note.property("level"), "ok")
+        self.assertIn("1616.75", w.note.text())
+
+    def test_zero_uses_existing_calibration(self):
+        w = self.win
+        self.calfile().write_text('{"IOFF": 1600, "ISENS": 66}')
+        port = FakePort()
+        port.i_mA = 100
+        self.connect(port)
+        w.zerobtn.click()
+        self.assertTrue(self.pump.until(lambda: w.zerobtn.isEnabled() and not w.pending, 5), w.note.text())
+        self.assertIn(["CAL", "IOFF", "1606.60"], port.controls())   # 1600 + 0,1 A × 66 mV/A
+        self.assertEqual(json.loads(self.calfile().read_text())["IOFF"], 1606.6)
+
+    def test_zero_aborts_when_motor_runs(self):
+        w = self.win
+        port = FakePort()
+        self.connect(port)
+        w.zerobtn.click()
+        port.state = 1
+        self.assertTrue(self.pump.until(lambda: w.zerobtn.isEnabled(), 5), w.note.text())
+        self.assertEqual(w.note.property("level"), "error")
+        self.assertNotIn("IOFF", [c[1] for c in port.controls() if c[0] == "CAL"])
+        self.assertFalse(self.calfile().exists())
+
+    def test_zero_released_on_disconnect(self):
+        w = self.win
+        self.connect(FakePort())
+        w.zerobtn.click()
+        w.disconnect()
+        self.assertTrue(self.pump.until(lambda: w.link is None and w.zero_samples is None, 2))
+        self.assertEqual(w.zerobtn.text(), "Kalibrasi nol arus")
+
+    def test_zero_requires_idle(self):
+        w = self.win
+        port = FakePort()
+        port.state = 1
+        self.connect(port)
+        w.zerobtn.click()
+        self.assertIn("IDLE", w.note.text())
+        self.assertTrue(w.zerobtn.isEnabled())
+
+
 def ports(*items):
     return [Mock(device=d, vid=v, description=d) for d, v in items]
 
