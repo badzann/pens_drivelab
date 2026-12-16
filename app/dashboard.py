@@ -907,6 +907,7 @@ class Dashboard(QWidget):
             self.notify(f"Nol arus: IOFF {ioff:.2f} mV (offset {offset:+.0f} mA dihapus). "
                         "Disimpan di calibration.json dan dikirim ulang setiap terhubung.", "ok")
 
+        self.set_busy(self.zerobtn, False)      # send() memasang status sibuk sendiri
         self.send("zero", [("CAL", "IOFF", f"{ioff:.2f}")], self.zerobtn, saved)
 
     def finish_zero(self, message):

@@ -906,6 +906,7 @@ class CurrentZeroTests(unittest.TestCase):
         self.assertEqual(w.calibration["IOFF"], 1616.75)
         self.assertEqual(w.note.property("level"), "ok")
         self.assertIn("1616.75", w.note.text())
+        self.assertEqual(w.zerobtn.text(), "Kalibrasi nol arus", "label kembali normal")
 
     def test_zero_uses_existing_calibration(self):
         w = self.win
