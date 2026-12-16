@@ -10,6 +10,15 @@ Aplikasi Windows untuk mengendalikan motor DC dengan Arduino Due, memantau kecep
 
 Dari PowerShell di folder proyek, jalankan `.\Mulai.cmd`. Setelah instalasi, perintah langsungnya `.\.venv\Scripts\python.exe app\dashboard.py`.
 
+## Memutar rekaman tanpa Arduino
+
+Saat status **OFFLINE**, buka folder `runs/` di File Explorer. Seret **satu file CSV** ke jendela DriveLab dan lepaskan. Tab **Replay** baru muncul setelah CSV berhasil dibaca dan rekaman langsung berjalan. Seret CSV lain untuk mengganti rekaman di tab yang sama.
+
+- **Jeda**, **Putar**, **Dari awal**, penggeser waktu dan pilihan 0,25× hingga 4× mengatur pemutaran. Pindah tab menjeda rekaman. Menghubungkan Arduino menutup Replay. Saat terhubung, aplikasi mengabaikan drop CSV.
+- Grafik atas memperlihatkan PV dan setpoint. Angka Poros bertanda negatif saat berputar mundur. Grafik bawah dapat menampilkan duty, tegangan atau arus. Kedua grafik bisa digeser dan dizoom. Klik ganda mengembalikan seluruh rentang waktu.
+- Rekaman memakai waktu MCU relatif terhadap sampel pertama. Jika nomor sampel melompat, kurva terputus dan angka dikosongkan selama jeda. Gunakan CSV DriveLab satu sesi, 13 kolom F dengan atau tanpa kolom `session`. Gelombang pin PWM tidak tersimpan dalam CSV.
+- Replay hanya membaca data, tanpa mengirim perintah ke motor. Status di dalam tab berasal dari rekaman. Kontrol motor di kiri tetap terpisah.
+
 ## Kontrol manual dan rekam CSV
 
 1. Periksa rangkaian dan batas catu bersama pendamping lab. Tutup Serial Monitor atau probe yang memakai port yang sama. Di blok kiri pilih Programming Port (contoh COM10), klik **Hubungkan**. Daftar port diperbarui otomatis setiap detik saat belum terhubung. Port Arduino ditaruh paling atas, dan port yang baru dicolok langsung terpilih. Tunggu status IDLE, telemetri bergerak dan poros berhenti. Tombol kini bertuliskan **Putuskan**.

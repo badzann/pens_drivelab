@@ -16,7 +16,7 @@ from queue import Empty
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QDir, QLockFile, QSize, Qt, QTimer
+from PySide6.QtCore import QDir, QLockFile, QSize, Qt, QTimer, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -57,6 +57,7 @@ TESTED_UMAX = 150  # CAL UMAX dalam permil (15%)
 sys.path.insert(0, str(ROOT / "tools"))
 from drivelab_probe import STATES, open_port  # noqa: E402
 from timeline import Timeline  # noqa: E402
+from replay import CSVLoader, ReplayPage  # noqa: E402
 
 FAULTS = ["—", "COMM", "OVERSPEED", "STALL", "OVERCURRENT", "UNDERVOLT", "OVERVOLT",
           "ENC_SIGN", "REV_TIMEOUT", "OVERRUN"]
@@ -85,6 +86,19 @@ class SignalView(pg.ViewBox):
     """Zoom waktu di bawah kursor. Sumbu kiri tetap mengatur skala nilai."""
 
     on_reset = None   # klik ganda: bila diisi, dipanggil sebagai ganti enableAutoRange()
+    time_bounds = None
+
+    def childrenBounds(self, *args, **kwargs):
+        bounds = super().childrenBounds(*args, **kwargs)
+        if self.time_bounds is not None:
+            # Padding piksel bawaan berbeda untuk dua grafik dengan lebar berbeda.
+            bounds[0] = list(self.time_bounds)
+        return bounds
+
+    def suggestPadding(self, axis):
+        if axis == 0 and self.time_bounds is not None:
+            return 0.025
+        return super().suggestPadding(axis)
 
     def wheelEvent(self, ev, axis=None):
         super().wheelEvent(ev, axis=0 if axis is None else axis)
@@ -163,6 +177,9 @@ class Dashboard(QWidget):
         self.clock = Timeline()
         self.trace = deque(maxlen=1500)
         self.live_end = None   # waktu sampel terakhir pada gambar sebelumnya
+        self.replay = None
+        self.csv_loader = CSVLoader()
+        self.csv_loader.ready.connect(self.replay_ready)
         self.recorder = Recorder(ROOT / "runs", self.meta)
         self.disconnect_file_error = ""
         self.exp = None
@@ -170,6 +187,7 @@ class Dashboard(QWidget):
         self.proposal = None
         self.last_frame = None
         self.last_rx = 0.0
+        self.frame_at = 0.0
         self.last_state = None
         self.close_on_idle = False
         self.start_pending = False
@@ -192,11 +210,16 @@ class Dashboard(QWidget):
         split.setStretchFactor(1, 1)
         split.setSizes([340, 920])
         root.addWidget(split, 1)
-        self.note = label("Pilih port Programming Arduino Due lalu klik Hubungkan.", "status")
+        self.note = label("Hubungkan Arduino Due atau jatuhkan satu CSV rekaman di sini untuk memutarnya.", "status")
+        self.note.setTextFormat(Qt.PlainText)
         self.note.setWordWrap(True)
         root.addWidget(self.note)
         self.mode.currentIndexChanged.connect(self.refresh_enabled)
         self.refresh_enabled()
+        self.setAcceptDrops(True)
+        # Jangan biarkan kolom port atau isian angka menerima path sebagai teks.
+        for edit in self.findChildren(QLineEdit):
+            edit.setAcceptDrops(False)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(40)
@@ -362,12 +385,7 @@ class Dashboard(QWidget):
         # Rentang waktu kedua grafik selalu sama: geser/zoom satu, yang lain ikut. Nilai waktunya
         # disalin, bukan setXLink, karena setXLink menyejajarkan posisi layar dan Duty hanya selebar
         # separuh grafik kecepatan.
-        for src, dst in ((self.speed_chart, self.duty_chart), (self.duty_chart, self.speed_chart)):
-            view = src.getViewBox()
-            view.on_reset = self.follow_live
-            view.sigRangeChangedManually.connect(
-                lambda mask, s=view, d=dst.getViewBox(): mask[0] and d.setXRange(*s.viewRange()[0], padding=0))
-            src.getPlotItem().autoBtn.clicked.connect(lambda *_: self.follow_live())
+        self.bind_time(self.speed_chart, self.duty_chart, self.follow_live)
         # Kotak kanan bawah: gelombang PWM pin D3 dari frame W (periode dan high terukur).
         pwm_view = SignalView(defaultPadding=0)
         pwm_view.setMouseEnabled(x=True, y=False)
@@ -454,6 +472,65 @@ class Dashboard(QWidget):
         self.tabs = tabs
         return tabs
 
+    @staticmethod
+    def bind_time(first, second, reset):
+        for src, dst in ((first, second), (second, first)):
+            view = src.getViewBox()
+            view.on_reset = reset
+            view.sigRangeChangedManually.connect(
+                lambda mask, s=view, d=dst.getViewBox(): mask[0] and d.setXRange(*s.viewRange()[0], padding=0))
+            src.getPlotItem().autoBtn.clicked.connect(lambda *_: reset())
+
+    @staticmethod
+    def dropped_csv(event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile() and event.possibleActions() & Qt.CopyAction:
+            path = Path(urls[0].toLocalFile())
+            if path.suffix.lower() == ".csv":
+                return path
+
+    def dragEnterEvent(self, event):
+        self.dragMoveEvent(event)
+
+    def dragMoveEvent(self, event):
+        if self.dropped_csv(event) and not (self.link or self.connecting):
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        self.dragMoveEvent(event)
+        if not event.isAccepted():
+            return
+        if self.replay:
+            self.replay.pause()
+        self.notify("Membaca rekaman CSV…")
+        self.csv_loader.load(self.dropped_csv(event))
+
+    @Slot(int, object, object)
+    def replay_ready(self, request, path, result):
+        if request != self.csv_loader.request or self.link or self.connecting:
+            return
+        if isinstance(result, str):
+            self.notify(f"CSV tidak dapat diputar. {result}", "error")
+            return
+        if self.replay is None:
+            self.replay = ReplayPage(self.chart)
+            self.bind_time(self.replay.speed, self.replay.signal, self.replay.reset_view)
+            self.tabs.addTab(self.replay, "Replay")
+        self.tabs.setCurrentWidget(self.replay)
+        self.replay.start(path, result)
+        self.notify("Replay offline. Jatuhkan CSV lain untuk mengganti rekaman.", "ok")
+
+    def close_replay(self):
+        self.csv_loader.cancel()
+        if self.replay:
+            self.replay.pause()
+            self.tabs.removeTab(self.tabs.indexOf(self.replay))
+            self.replay.deleteLater()
+            self.replay = None
+
     def button(self, layout, title, callback):
         # Efek klik ada di QSS (:pressed menekan tombol ke bawah), tanpa animasi kedip.
         b = QPushButton(title)
@@ -513,6 +590,8 @@ class Dashboard(QWidget):
     def clear_live_plot(self):
         self.trace.clear()
         self.live_end = None
+        for chart in (self.speed_chart, self.duty_chart):
+            chart.getViewBox().time_bounds = None
         for line in self.lines:
             line.setData([], [])
         self.follow_live()
@@ -653,6 +732,7 @@ class Dashboard(QWidget):
         if self.skipped_umax:
             # Saat koneksi awal belum ada telemetri IDLE untuk konfirmasi.
             del calibration["UMAX"]
+        self.close_replay()
         self.connecting = True
         self.set_busy(self.connbtn, True)
         self.notify("Menghubungkan… Due reset saat port dibuka, tunggu beberapa detik.")
@@ -724,10 +804,7 @@ class Dashboard(QWidget):
             reason = f"{reason or 'Koneksi ditutup.'} {file_error}"
         self.last_frame = None
         self.last_state = None
-        self.trace.clear()
-        self.live_end = None
-        for line in self.lines:
-            line.setData([], [])
+        self.clear_live_plot()
         self.rpm.setText("—")
         self.show_pwm(None)
         self.power.setText("Duty — · V — · I —")
@@ -1235,6 +1312,7 @@ class Dashboard(QWidget):
 
     def on_frame(self, row):
         self.last_rx = time.monotonic()
+        self.frame_at = getattr(row, "received_at", self.last_rx)
         if self.clock.add(row[0], row[1], getattr(row, "epoch", None)):
             self.disconnect("MCU memulai sesi baru (reset). Hubungkan kembali.")
             return
@@ -1280,7 +1358,9 @@ class Dashboard(QWidget):
 
     def refresh_pwm(self):
         r, link = self.last_frame, self.link
-        fresh = link is not None and getattr(link, "wave", None) and time.monotonic() - link.wave_at < 1
+        now = time.monotonic()
+        fresh = (link is not None and getattr(link, "wave", None)
+                 and now - link.wave_at < 1 and now - self.frame_at < 1)
         self.show_pwm(link.wave if fresh else None, r.dr, r.u10)
 
     def refresh_live(self):
@@ -1288,6 +1368,8 @@ class Dashboard(QWidget):
         if r is None:
             return
         t, pv, sp, u = np.array(self.trace).T
+        for chart in (self.speed_chart, self.duty_chart):
+            chart.getViewBox().time_bounds = (t[0], max(t[0] + .02, t[-1]))
         for line, data in zip(self.lines, (pv, sp, u)):
             line.setData(t, data)
         # Ikuti data lagi bila seluruh rentang yang digeser sudah keluar dari riwayat 30 s, atau
@@ -1322,6 +1404,7 @@ class Dashboard(QWidget):
 
     def closeEvent(self, event):
         self.port_timer.stop()
+        self.close_replay()
         self.close_limit_box()
         self.exp = None
         if self.link:

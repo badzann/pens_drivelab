@@ -12,8 +12,8 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 
 import pyqtgraph as pg
-from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QWheelEvent
+from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QWheelEvent
 from PySide6.QtTest import QTest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -937,6 +937,8 @@ class PwmPanelTests(unittest.TestCase):
         QTest.mouseRelease(w.duty_chart.viewport(), Qt.LeftButton, pos=point)
         self.assertTrue(sv.autoRangeEnabled()[0])
         self.assertTrue(dv.autoRangeEnabled()[0])
+        self.pump.until(lambda: False, 0.12)
+        self.assert_same_time(w.speed_chart, w.duty_chart)
         # Geser duty, lalu tombol A di grafik kecepatan juga memulihkan keduanya.
         self.drag(w.duty_chart, 60)
         self.assert_same_time(w.speed_chart, w.duty_chart)
@@ -945,6 +947,23 @@ class PwmPanelTests(unittest.TestCase):
         button.clicked.emit(button)
         self.assertTrue(sv.autoRangeEnabled()[0])
         self.assertTrue(dv.autoRangeEnabled()[0])
+        w.resize(1080, 700)
+        self.pump.until(lambda: False, 0.12)
+        self.assert_same_time(w.speed_chart, w.duty_chart)
+
+    def test_new_wave_cannot_reuse_stale_drive_direction(self):
+        p = FakePort()
+        p.state, p.u10 = 1, 1000
+        self.connect(p)
+        p._frame_f = lambda: None
+        w = self.win
+        self.assertTrue(self.pump.until(lambda: time.monotonic() - w.last_rx > 1.05, 1.6))
+        p._push("W,0,0,0,0,0")
+        self.assertTrue(self.pump.until(lambda: w.link.wave is not None, 0.4))
+        self.pump.until(lambda: False, 0.1)
+        self.assertIn("Belum ada data PWM", w.pwm_text)
+        p._push("F,10,200000,0,2,0,0,0,0,0,0,24000,0,8")
+        self.assertTrue(self.pump.until(lambda: "ke motor 0%" in w.pwm_text, 0.4))
 
     def test_zoomed_out_view_follows_when_data_reaches_right_edge(self):
         # Review bae5a87: zoom-out yang tepi kanannya melewati "sekarang" ikut data lagi
@@ -1323,6 +1342,116 @@ class PortDetectionTests(unittest.TestCase):
         w.disconnect()
         w.refresh_ports()
         self.assertEqual((self.items(), w.port.currentText()), (["COM11"], "COM11"))
+
+
+class ReplayTests(unittest.TestCase):
+    setUp, tearDown, connect = DashboardTests.setUp, DashboardTests.tearDown, DashboardTests.connect
+
+    def drop(self, *paths):
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
+        graph = self.win.speed_chart.viewport()
+        point = QPointF(graph.mapTo(self.win, graph.rect().center()))
+        for kind in (QDragEnterEvent, QDragMoveEvent, QDropEvent):
+            event = kind(point, Qt.CopyAction | Qt.MoveAction, mime, Qt.LeftButton, Qt.NoModifier)
+            QApplication.sendEvent(self.win.windowHandle(), event)
+            if not event.isAccepted():
+                return False
+            self.assertEqual(event.dropAction(), Qt.CopyAction)
+        return True
+
+    def recording(self):
+        path = Path(self.tmp.name) / "motor uji.CSV"
+        path.write_text("seq,t_us,st,md,dr,sp,rpm10,pv10,dcnt,u10,v_mV,i_mA,fl,session\n"
+                        "65535,4294957296,1,2,1,450,-4490,4490,-120,224,24200,-8,8,0\n"
+                        "0,10000,1,2,1,450,-4500,4500,-120,225,24100,12,40,0\n"
+                        "100,2010000,0,2,1,0,0,0,0,0,24000,6,8,0\n", encoding="utf-8-sig")
+        return path
+
+    def test_drop_only_replay_and_missing_frames(self):
+        w = self.win
+        w.show()
+        path = self.recording()
+        before = path.read_bytes()
+        self.assertEqual(w.tabs.count(), 2)
+        self.assertFalse(self.drop(path, path))
+        self.assertFalse(self.drop(path.with_suffix(".json")))
+        with patch.object(w.worker, "submit") as send, patch.object(w.worker, "open") as serial:
+            self.assertTrue(self.drop(path))
+            self.assertTrue(self.pump.until(lambda: w.tabs.count() == 3, 2), w.note.text())
+            page = w.tabs.currentWidget()
+            self.assertEqual(w.tabs.tabText(w.tabs.currentIndex()), "Replay")
+            self.assertTrue(page.timer.isActive())
+            self.assertTrue(self.pump.until(lambda: page.slider.value() > 0, 1))
+            page.play.click()
+            self.assertFalse(page.timer.isActive())
+            self.assertEqual(page.slider.maximum(), 2020)
+            page.slider.setValue(20)
+            self.assertIn("STOPPING", page.state.text())
+            self.assertIn("-450.0", page.values.text())
+            page.slider.setValue(500)
+            self.assertIn("Data hilang", page.state.text())
+            self.assertNotIn("450", page.values.text())
+            self.assertTrue(dashboard.np.isnan(page.pv.yData).any())
+            for index in (0, 1, 2):
+                page.measure.setCurrentIndex(index)
+                self.assertTrue(dashboard.np.isnan(page.curve.yData).any())
+            self.assertEqual(page.curve.yData[1], 12)
+            page.slider.setValue(2020)
+            self.assertIn("IDLE", page.state.text())
+            page.play.click()
+            self.assertTrue(page.timer.isActive())
+            self.assertLess(page.slider.value(), 20)
+            w.tabs.setCurrentIndex(0)
+            self.assertFalse(page.timer.isActive())
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(w.runbtn.isEnabled())
+            self.assertFalse(w.trace)
+            serial.assert_not_called()
+            send.assert_not_called()
+
+    def test_legacy_replay_and_end(self):
+        w = self.win
+        w.show()
+        path = self.recording()
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        path.write_text("\n".join(line.rsplit(",", 1)[0] for line in lines))
+        self.assertTrue(self.drop(path))
+        self.assertTrue(self.pump.until(lambda: w.replay is not None, 2))
+        page = w.replay
+        page.rate.setCurrentIndex(4)
+        self.assertTrue(self.pump.until(lambda: not page.timer.isActive(), 2))
+        self.assertEqual(page.slider.value(), page.slider.maximum())
+        self.assertIn("IDLE", page.state.text())
+        self.assertEqual(page.speed.viewRange()[0], page.signal.viewRange()[0])
+
+    def test_connection_cancels_loading(self):
+        w = self.win
+        w.show()
+        self.assertTrue(self.drop(self.recording()))
+        self.connect(FakePort())
+        self.assertEqual(w.tabs.count(), 2)
+        self.assertIsNone(w.replay)
+        self.assertTrue(w.runbtn.isEnabled())
+
+    def test_drop_invalid_and_replace(self):
+        w = self.win
+        w.show()
+        bad = Path(self.tmp.name) / "salah.csv"
+        bad.write_text("x,y\n1,2\n")
+        self.drop(bad)
+        self.assertTrue(self.pump.until(lambda: w.note.property("level") == "error", 1))
+        self.assertEqual(w.tabs.count(), 2)
+        self.assertTrue(self.drop(self.recording()))
+        self.assertTrue(self.pump.until(lambda: w.tabs.count() == 3, 2))
+        data = next((Path(__file__).parent / "data").glob("*_BENCH.csv"))
+        self.assertTrue(self.drop(data))
+        self.assertTrue(self.pump.until(lambda: w.replay.slider.maximum() > 10000, 2))
+        self.assertEqual(w.tabs.count(), 3)
+        self.connect(FakePort())
+        self.assertEqual(w.tabs.count(), 2)
+        self.assertFalse(self.drop(data))
+        self.assertTrue(w.runbtn.isEnabled())
 
 
 if __name__ == "__main__":
